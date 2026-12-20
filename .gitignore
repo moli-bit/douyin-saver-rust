@@ -1,0 +1,12 @@
+/target/
+/.tools/
+/.cargo-cache/
+/dist/
+/previews/
+/release/
+/.rust-instance
+/配置.json
+/下载日志.txt
+/作品记录.json
+*.sqlite3*
+*.lock.tmp
