@@ -1,4 +1,6 @@
 mod fonts;
+#[cfg(test)]
+mod retry_tests;
 
 use super::*;
 use egui::{
@@ -161,16 +163,19 @@ impl App {
                     "默认下载最高分辨率，按作者 UID 归档"
                 };
                 let mut left = r;
-                if r.width() > 760. {
+                let current = self.workers.active.last();
+                if r.width() > 760. || current.is_some() {
                     let mut right = r;
                     right.min.x = r.right() - 280.;
                     left.max.x = right.left() - 8.;
                     line_text(
                         ui,
                         right,
-                        "按作品 ID 去重  ·  同名文件自动编号",
+                        current.map_or("按作品 ID 去重  ·  同名文件自动编号", |job| {
+                            &job.task.message
+                        }),
                         13.,
-                        DIM,
+                        if current.is_some() { BLUE } else { DIM },
                         Align::Max,
                     );
                 }
@@ -301,7 +306,8 @@ impl App {
     }
     fn toolbar(&mut self, ui: &mut Ui) {
         let all = self.history.all;
-        let small = ui.available_width() < 865.;
+        let small = ui.available_width() < 950.;
+        let narrow = ui.available_width() < 760.;
         ui.horizontal(|ui| {
             heading(ui, if all { "下载历史" } else { "下载任务" }, 19.);
             let count = self.history.rows.iter().filter(|(_, v)| *v).count();
@@ -344,6 +350,20 @@ impl App {
                         .extend(self.history.rows.iter().map(|(t, _)| t.id));
                     self.history.rows.clear();
                 }
+                if !all
+                    && ui
+                        .add_enabled_ui(!self.workers.refreshing && !self.quitting, |ui| {
+                            button(ui, "一键重试", 86., 2)
+                        })
+                        .inner
+                        .on_hover_text(
+                            "重试全部历史中的失败作品，自动跳过重复、已完成、已取消和排队中的作品",
+                        )
+                        .clicked()
+                {
+                    let result = self.retry_failed();
+                    self.report(result);
+                }
                 if button(
                     ui,
                     if self.full { "退出全屏" } else { "全屏" },
@@ -355,7 +375,13 @@ impl App {
                 {
                     self.toggle_full(ui.ctx());
                 }
-                let width = if small { 75. } else { 112. };
+                let width = if narrow {
+                    48.
+                } else if small {
+                    75.
+                } else {
+                    112.
+                };
                 ui.allocate_ui_with_layout(
                     vec2(width + 90., 34.),
                     Layout::left_to_right(Align::Center),
@@ -681,6 +707,8 @@ fn chip(ui: &Ui, r: Rect, t: &Task, ok: bool, frac: Option<f32>) {
             format!("{}%", (f * 100.) as u32),
             Color::from_rgb(153, 178, 255),
         ),
+        (Some(_), _, _) if t.message == "等待下载" => ("排队中".into(), MUTE),
+        (Some(_), _, _) if t.message.ends_with("秒后开始下载") => ("等待中".into(), BLUE),
         (Some(_), _, _) => ("处理中".into(), Color::from_rgb(153, 178, 255)),
         (_, _, true) => ("已完成".into(), Color::from_rgb(70, 226, 187)),
         (_, "error", _) => ("失败".into(), Color::from_rgb(255, 132, 137)),

@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::Local;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior::Immediate};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -213,6 +213,66 @@ pub fn load(root: &Path, task_id: i64) -> Result<Task> {
 
 fn direct_id(url: &str) -> &str {
     url.rsplit('/').next().filter(|v| valid_id(v)).unwrap_or("")
+}
+
+/// Read all failed works, newest first, independently of the visible history page.
+pub fn retry_candidates(root: &Path) -> Result<Vec<(String, String)>> {
+    let mut db = connect(root)?;
+    let tx = db.transaction()?;
+    // Queued jobs can be cancelled before identification. Match those attempts
+    // to an earlier known work by link, including its other share links.
+    let mut aliases = HashMap::new();
+    let mut attempts = Vec::new();
+    let mut stmt = tx.prepare(&format!(
+        "SELECT t.work_id,t.url,t.state='error' FROM tasks t
+         WHERE t.finished_at >= (SELECT min(finished_at) FROM tasks WHERE state='error'){ORDER}"
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut id: String = row.get(0)?;
+        let link = extract_url(&row.get::<_, String>(1)?).unwrap_or_default();
+        let failed: bool = row.get(2)?;
+        let direct = direct_id(&link);
+        let invalid_direct = link.starts_with("https://www.douyin.com/")
+            && (direct.len() < 5 || (!id.is_empty() && direct != id));
+        if failed && (link.is_empty() || invalid_direct) {
+            continue;
+        }
+        if id.is_empty() {
+            id = direct.to_owned();
+        }
+        if !id.is_empty() && !link.is_empty() {
+            aliases.entry(link.clone()).or_insert_with(|| id.clone());
+        }
+        attempts.push((id, link, failed));
+    }
+    if attempts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = HashSet::new();
+    let mut links = HashSet::new();
+    let mut saved =
+        tx.prepare("SELECT id,url FROM works UNION ALL SELECT work_id,url FROM downloaded_urls")?;
+    let mut rows = saved.query([])?;
+    while let Some(row) = rows.next()? {
+        ids.insert(row.get::<_, String>(0)?);
+        if let Some(link) = extract_url(&row.get::<_, String>(1)?) {
+            links.insert(link);
+        }
+    }
+    let mut result = Vec::new();
+    for (mut id, link, failed) in attempts {
+        if id.is_empty() {
+            id = aliases.remove(&link).unwrap_or_default();
+        }
+        // Both keys must be recorded even if one already matched.
+        let new_id = id.is_empty() || ids.insert(id.clone());
+        let new_link = links.insert(link.clone());
+        if failed && new_id && new_link {
+            result.push((id, link));
+        }
+    }
+    Ok(result)
 }
 
 pub fn known_url(root: &Path, url: &str) -> Result<bool> {

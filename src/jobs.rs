@@ -16,6 +16,26 @@ use std::{
 
 mod metadata;
 
+const QUEUE_GAP: Duration = Duration::from_secs(15);
+
+// The deadline belongs to the previous task. Cancelling a waiting task must
+// neither reset that deadline nor make the remaining queue start early.
+fn wait_for_slot(deadline: Instant, cancel: &AtomicBool, mut countdown: impl FnMut(u64)) {
+    let mut shown = 0;
+    while !cancel.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        if secs != shown {
+            countdown(secs);
+            shown = secs;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
 pub struct Job {
     pub task: Task,
     pub frac: f32,
@@ -23,6 +43,7 @@ pub struct Job {
 }
 
 pub enum Event {
+    Identified(i64, String),
     Progress(i64, String, f32),
     Name(i64, String, String),
     Finished(i64, Result<String>),
@@ -63,9 +84,17 @@ impl Workers {
         let worker = notify.clone();
         let (queue, reader) = channel::<(Task, bool, Arc<AtomicBool>)>();
         thread::spawn(move || {
+            let mut next_start = Instant::now();
             for (task, automatic, cancel) in reader {
                 let key = task.id;
+                wait_for_slot(next_start, &cancel, |seconds| {
+                    worker.send(Event::Progress(key, format!("{seconds} 秒后开始下载"), -1.));
+                });
+                let started = !cancel.load(Ordering::Relaxed);
                 let result = run(&root, task, automatic, &cancel, &worker);
+                if started {
+                    next_start = Instant::now() + QUEUE_GAP;
+                }
                 worker.send(Event::Finished(key, result));
             }
         });
@@ -80,13 +109,34 @@ impl Workers {
         }
     }
     pub fn add(&mut self, url: String, automatic: bool) -> Result<()> {
-        ensure!(
-            !self.active.iter().any(|job| job.task.url == url),
-            "此链接已在下载队列中"
-        );
+        // Normalized short links end with '/', direct links end with the work ID.
+        let id = url.rsplit('/').next().unwrap_or_default().to_owned();
+        ensure!(!self.pending(&url, &id), "此作品已在下载队列中");
+        self.enqueue(url, id, automatic)
+    }
+
+    fn pending(&self, url: &str, work_id: &str) -> bool {
+        self.active
+            .iter()
+            .any(|job| job.task.url == url || (!work_id.is_empty() && job.task.work_id == work_id))
+    }
+
+    pub fn retry_failed(&mut self, root: &Path) -> Result<usize> {
+        let mut added = 0;
+        for (work_id, url) in library::retry_candidates(root)? {
+            if !self.pending(&url, &work_id) {
+                self.enqueue(url, work_id, false)?;
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    fn enqueue(&mut self, url: String, work_id: String, automatic: bool) -> Result<()> {
         self.serial -= 1;
         let task = Task {
             id: self.serial,
+            work_id,
             title: url.clone(),
             url,
             state: "running".into(),
@@ -240,7 +290,12 @@ fn run(
         }
         progress("正在识别作品", -1.);
         let (id, kind) = download::identify(&task.url, cancel)?;
+        ensure!(
+            task.work_id.is_empty() || task.work_id == id,
+            "分享链接指向了其他作品，已停止重试"
+        );
         task.work_id = id.clone();
+        notify.send(Event::Identified(key, id.clone()));
         if let Some(found) = library::existing(root, &id, &task.url)? {
             return Ok(Some(format!("作品已下载  {}", found.title)));
         }

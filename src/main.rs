@@ -200,6 +200,20 @@ impl App {
         }
         Ok(())
     }
+    fn retry_failed(&mut self) -> Result<()> {
+        ensure!(
+            !self.workers.refreshing && !self.quitting,
+            "当前无法重试，请稍后再试"
+        );
+        let count = self.workers.retry_failed(&self.root)?;
+        self.notice = if count == 0 {
+            "没有可重试的失败作品，已跳过队列中的任务".into()
+        } else {
+            self.history.scroll_top = true;
+            format!("已将 {count} 个失败作品加入重试队列")
+        };
+        Ok(())
+    }
     fn paste(&mut self, start: bool) -> Result<()> {
         if !start || self.share.trim().is_empty() {
             self.share = platform::clipboard()?;
@@ -280,6 +294,11 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.workers.events.try_recv() {
             match e {
+                Event::Identified(id, work_id) => {
+                    if let Some(j) = self.workers.active.iter_mut().find(|j| j.task.id == id) {
+                        j.task.work_id = work_id;
+                    }
+                }
                 Event::Name(id, author, title) => {
                     if let Some(j) = self.workers.active.iter_mut().find(|j| j.task.id == id) {
                         j.task.author = author;
