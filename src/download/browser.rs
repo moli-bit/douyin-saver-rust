@@ -389,9 +389,7 @@ fn load_page(
                     if !current_page(page["href"].as_str().unwrap_or(""), id) {
                         continue;
                     }
-                    if let Some(item) = embedded(&page["scripts"], id) {
-                        details.add(item, id);
-                    }
+                    embedded(&page["scripts"], id, &mut details);
                     page["scripts"] = Value::Null;
                     details.page = page;
                 }

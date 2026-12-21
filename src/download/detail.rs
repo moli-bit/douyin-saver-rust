@@ -40,7 +40,9 @@ pub(super) fn matches_work(item: &Value, id: &str) -> bool {
     found
 }
 
-fn find_embedded<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
+// A preview and the full post can occur in different fragments of the same page.
+// Keep matching records together, as we do for separate detail responses.
+fn collect_embedded(v: &Value, id: &str, details: &mut Details) {
     match v {
         Value::Object(m) => {
             if matches_work(v, id)
@@ -49,12 +51,18 @@ fn find_embedded<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
                     || v["statistics"].is_object()
                     || v["stats"].is_object())
             {
-                return Some(v);
+                details.add(v.clone(), id);
             }
-            m.values().find_map(|item| find_embedded(item, id))
+            for item in m.values() {
+                collect_embedded(item, id, details);
+            }
         }
-        Value::Array(items) => items.iter().find_map(|item| find_embedded(item, id)),
-        _ => None,
+        Value::Array(items) => {
+            for item in items {
+                collect_embedded(item, id, details);
+            }
+        }
+        _ => (),
     }
 }
 
@@ -66,14 +74,15 @@ fn decode_json(raw: &str) -> Option<Value> {
 }
 
 /// Serialized fragments may be split in the middle of a field. Only parse JSON, never run the page strings.
-pub(super) fn embedded(scripts: &Value, id: &str) -> Option<Value> {
+pub(super) fn embedded(scripts: &Value, id: &str, details: &mut Details) {
     static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?:^|[0-9a-f]+:|"(?:aweme|detail)"\s*:\s*)(?:\[|\{)"#).unwrap()
     });
     let mut fragments = String::new();
     for raw in scripts
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
         .map(str::trim)
     {
@@ -94,13 +103,10 @@ pub(super) fn embedded(scripts: &Value, id: &str) -> Option<Value> {
     for line in fragments.lines().filter(|line| line.contains(id)) {
         for m in BOUNDARY.find_iter(line).take(40) {
             if let Some(obj) = decode_json(&line[m.end() - 1..]) {
-                if let Some(item) = find_embedded(&obj, id) {
-                    return Some(item.clone());
-                }
+                collect_embedded(&obj, id, details);
             }
         }
     }
-    None
 }
 
 fn author_uid(records: &[Value]) -> String {
@@ -374,19 +380,28 @@ impl Details {
             })
             .unwrap_or_else(|| text(page, &["desc", "title"]))
             .to_owned();
-        if let Some(album) = records.iter().find(|v| {
-            v["images"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-        }) {
+        // Choose one ordered list, never concatenate duplicate responses or use
+        // the work-level preview video as a substitute for any individual page.
+        let album = records
+            .iter()
+            .rev()
+            .filter_map(|v| {
+                let pages = v["images"].as_array().filter(|a| !a.is_empty())?;
+                let slides = pages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, page)| slide(page, i + 1))
+                    .collect::<Result<Vec<_>>>();
+                let motion = slides
+                    .as_ref()
+                    .ok()
+                    .map(|s| s.iter().filter(|p| p.motion).count());
+                Some(((pages.len(), motion), v, slides))
+            })
+            .max_by_key(|(rank, _, _)| *rank);
+        if let Some((_, album, slides)) = album {
             info.title = links::title(text(album, &["itemTitle", "item_title"]));
-            info.slides = album["images"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .map(|(index, v)| slide(v, index + 1))
-                .collect::<Result<_>>()?;
+            info.slides = slides?;
             info.referer = format!("https://www.douyin.com/note/{id}");
         } else {
             if kind == "note" || text(page, &["href"]).contains("/note/") {
@@ -470,6 +485,61 @@ mod tests {
         assert_eq!(out.social.likes, Some(0));
     }
     #[test]
+    fn one_live_page_honors_its_own_mp4_even_on_a_video_link() {
+        let mut data = Details::new();
+        data.add(
+            json!({
+                "aweme_id": ID, "author": {"nickname":"名字"},
+                "video": {"play_addr":"https://v.douyinvod.com/preview.mp4"},
+                "images": [{
+                    "live_photo_type": 1,
+                    "url_list": ["https://p3.douyinpic.com/still.jpg"],
+                    "video": {"play_addr":{"url_list":["https://v.douyinvod.com/01.mp4"]}}
+                }]
+            }),
+            ID,
+        );
+        let out = data.info(ID, "video", false, true).unwrap().unwrap();
+        assert!(out.streams.is_empty());
+        assert_eq!(out.slides.len(), 1);
+        assert!(out.slides[0].motion);
+        assert_eq!(out.slides[0].urls, ["https://v.douyinvod.com/01.mp4"]);
+        assert_eq!(out.referer, format!("https://www.douyin.com/note/{ID}"));
+    }
+
+    #[test]
+    fn complete_motion_pages_win_over_preview_and_stills_without_duplication() {
+        let mut data = Details::new();
+        let still = json!({"urlList":["https://p3.douyinpic.com/still.jpg"], "video":{}});
+        let preview = json!({
+            "awemeId":ID, "author":{"nickname":"名字"},
+            "video":{"playAddr":"https://v.douyinvod.com/preview.mp4"}
+        });
+        let motion = json!({"awemeId":ID, "images":[
+            {"video":{"playAddr":"https://v.douyinvod.com/02.mp4"}},
+            {"video":{"playAddr":"https://v.douyinvod.com/01.mp4"}}
+        ]});
+        let scripts = json!([
+            preview.to_string(),
+            json!([
+                {"awemeId":ID, "images":[still]},
+                {"awemeId":"999999", "images":[still,still,still]},
+                {"awemeId":ID, "images":[still,still]},
+                motion
+            ])
+            .to_string()
+        ]);
+        embedded(&scripts, ID, &mut data);
+        assert!(!data.add(motion, ID));
+        let out = data.info(ID, "video", false, true).unwrap().unwrap();
+        assert!(out.streams.is_empty());
+        assert_eq!(out.slides.len(), 2);
+        assert!(out.slides.iter().all(|p| p.motion));
+        assert_eq!(out.slides[0].urls, ["https://v.douyinvod.com/02.mp4"]);
+        assert_eq!(out.slides[1].urls, ["https://v.douyinvod.com/01.mp4"]);
+    }
+
+    #[test]
     fn split_scripts_and_motion_album() {
         let detail = json!({"awemeId":ID,"authorInfo":{"userId":"12345","nickName":"名字"},"images":[
          {"urlList":["https://p3.douyinpic.com/original"]},
@@ -480,7 +550,7 @@ mod tests {
             format!("self.__pace_f.push({});", json!([1, &raw[24..]]))
         ]);
         let mut data = Details::new();
-        data.add(embedded(&scripts, ID).unwrap(), ID);
+        embedded(&scripts, ID, &mut data);
         let out = data.info(ID, "note", false, false).unwrap().unwrap();
         assert_eq!(out.slides.len(), 2);
         assert!(!out.slides[0].motion);
