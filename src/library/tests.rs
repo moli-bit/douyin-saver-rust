@@ -87,6 +87,62 @@ fn shares_aliases_retry_and_history() -> Result<()> {
 }
 
 #[test]
+fn retry_candidates_skip_saved_cancelled_and_duplicate_links() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    init(root)?;
+    done(root, UID)?;
+    let db = connect(root)?;
+    db.execute_batch(
+        "INSERT INTO tasks(work_id,title,author,description,url,state,message,finished_at,path)
+        VALUES
+        ('','','','','https://v.douyin.com/G7SxT-3/?src=share','error','','2026-12-21',''),
+        ('7022222222222222222','','','','https://v.douyin.com/other/','error','','2026-12-21',''),
+        ('55555','','','','https://v.douyin.com/old/','error','','2026-12-21',''),
+        ('55555','','','','https://v.douyin.com/new/','error','','2026-12-21',''),
+        ('','','','','https://v.douyin.com/new','cancel','','2026-12-21',''),
+        ('66666','','','','https://v.douyin.com/hidden/','error','','2026-12-21',''),
+        ('66666','','','','','done','','2026-12-21',''),
+        ('','','','','https://v.douyin.com/again/','cancel','','2026-12-21',''),
+        ('','','','','分享 https://v.douyin.com/again/?src=copy','error','','2026-12-21',''),
+        ('','','','','https://v.douyin.com/again','error','','2026-12-21',''),
+        ('77777','','','','https://v.douyin.com/alias/','error','','2026-12-21',''),
+        ('','','','','https://www.douyin.com/note/77777?foo=1','error','','2026-12-21',''),
+        ('','','','','https://other.example/test/','error','','2026-12-21',''),
+        ('','','','','','error','','2026-12-21',''),
+        ('','','','','https://www.douyin.com/video/12','error','','2026-12-21','')",
+    )?;
+    let expected = vec![
+        (
+            "77777".to_owned(),
+            "https://www.douyin.com/note/77777".to_owned(),
+        ),
+        (String::new(), "https://v.douyin.com/again/".to_owned()),
+    ];
+    assert_eq!(retry_candidates(root)?, expected);
+    assert_eq!(retry_candidates(root)?, expected);
+    assert_eq!(list(root, "", "", 1, 0)?.1, 16);
+    Ok(())
+}
+
+#[test]
+fn retry_candidates_include_failures_beyond_recent_history() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    init(root)?;
+    connect(root)?.execute_batch(
+        "WITH RECURSIVE items(n) AS (VALUES(10000) UNION ALL SELECT n+1 FROM items WHERE n<10200)
+         INSERT INTO tasks(work_id,title,author,description,url,state,message,finished_at,path)
+         SELECT n,'','','','https://www.douyin.com/video/'||n,'error','','2026-12-21','' FROM items",
+    )?;
+    let candidates = retry_candidates(root)?;
+    assert_eq!(candidates.len(), 201);
+    assert_eq!(candidates[0].0, "10200");
+    assert_eq!(candidates[200].0, "10000");
+    Ok(())
+}
+
+#[test]
 fn public_stats_do_not_overwrite_local_marks() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
