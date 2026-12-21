@@ -17,7 +17,7 @@ mod variants;
 
 pub use browser::{comment_page, comments, CommentPage};
 pub use links::{extract_url, identify};
-pub use transfer::{fetch_image, save};
+pub use transfer::{fetch_image, save, save_bgm};
 
 #[derive(Debug)]
 pub struct Info {
@@ -32,6 +32,13 @@ pub struct Info {
     user_agent: String,
     streams: Vec<variants::Stream>,
     slides: Vec<detail::Slide>,
+    music: Option<detail::Music>,
+}
+
+impl Info {
+    pub fn has_bgm(&self) -> bool {
+        self.music.is_some()
+    }
 }
 
 pub fn resolve(id: &str, kind: &str, cancel: &AtomicBool) -> Result<Info> {

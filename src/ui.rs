@@ -587,6 +587,11 @@ impl App {
             Click::Open => platform::open(path()?)?,
             Click::WorkPage => platform::comment(&t.work_id, t.album)?,
             Click::Locate => platform::locate(path()?)?,
+            Click::Music => {
+                ensure!(!self.workers.refreshing && !self.quitting, "请稍后再试");
+                self.workers.add_music(&t)?;
+                self.notice = "已加入图文配乐补下载队列".into();
+            }
             Click::Retry => self.submit(&t.url, false)?,
             Click::Refresh => self.workers.refresh(self.root.clone(), t)?,
             Click::Trash => {
@@ -654,6 +659,7 @@ impl App {
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum Click {
     Play,
+    Music,
     Locate,
     Retry,
     Trash,
@@ -856,6 +862,14 @@ fn card(
             result = Some(Click::Play);
         }
         response.context_menu(|ui| {
+            if t.album
+                && t.bgm_bytes == 0
+                && !t.work_id.is_empty()
+                && ui.button("补下载图文配乐").clicked()
+            {
+                result = Some(Click::Music);
+                ui.close_menu();
+            }
             if ui.button("使用系统应用打开").clicked() {
                 result = Some(Click::Open);
                 ui.close_menu();
@@ -887,7 +901,8 @@ fn card(
     }
     if ok {
         parts.push(if t.album {
-            format!("{} 页", t.pages.len())
+            let music = if t.bgm_bytes > 0 { " · BGM" } else { "" };
+            format!("{} 页{music}", t.pages.len())
         } else {
             "MP4".to_string()
         });

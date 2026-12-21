@@ -67,6 +67,7 @@ pub struct Task {
     pub bytes: u64,
     pub album: bool,
     pub pages: Vec<AlbumPage>,
+    pub bgm_bytes: u64,
     pub resolution: String,
     pub social: Social,
 }

@@ -4,6 +4,7 @@ use douyin_saver_rust::{
     model::{Social, Task},
 };
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -48,6 +49,7 @@ pub enum Event {
     Name(i64, String, String),
     Finished(i64, Result<String>),
     Social(i64),
+    Music(i64, Result<tempfile::TempDir>),
     Updated(Result<String>),
 }
 
@@ -64,12 +66,18 @@ impl Notify {
     }
 }
 
+enum Request {
+    Download(bool),
+    Music(i64),
+}
+
 pub struct Workers {
     pub events: Receiver<Event>,
     pub active: Vec<Job>,
-    queue: Sender<(Task, bool, Arc<AtomicBool>)>,
+    queue: Sender<(Task, Request, Arc<AtomicBool>)>,
     notify: Notify,
     social_cancel: Arc<AtomicBool>,
+    pub checked_music: HashSet<i64>,
     pub refreshing: bool,
     serial: i64,
 }
@@ -82,16 +90,20 @@ impl Workers {
             tx,
         };
         let worker = notify.clone();
-        let (queue, reader) = channel::<(Task, bool, Arc<AtomicBool>)>();
+        let (queue, reader) = channel::<(Task, Request, Arc<AtomicBool>)>();
         thread::spawn(move || {
             let mut next_start = Instant::now();
-            for (task, automatic, cancel) in reader {
+            for (task, request, cancel) in reader {
                 let key = task.id;
                 wait_for_slot(next_start, &cancel, |seconds| {
                     worker.send(Event::Progress(key, format!("{seconds} 秒后开始下载"), -1.));
                 });
                 let started = !cancel.load(Ordering::Relaxed);
-                let result = run(&root, task, automatic, &cancel, &worker);
+                let result = match request {
+                    Request::Download(automatic) => run(&root, task, automatic, &cancel, &worker),
+                    Request::Music(id) => library::load(&root, id)
+                        .map(|saved| backfill(&root, key, &saved, &cancel, &worker)),
+                };
                 if started {
                     next_start = Instant::now() + QUEUE_GAP;
                 }
@@ -105,6 +117,7 @@ impl Workers {
             notify,
             serial: 0,
             social_cancel: Arc::default(),
+            checked_music: HashSet::new(),
             refreshing: false,
         }
     }
@@ -112,7 +125,14 @@ impl Workers {
         // Normalized short links end with '/', direct links end with the work ID.
         let id = url.rsplit('/').next().unwrap_or_default().to_owned();
         ensure!(!self.pending(&url, &id), "此作品已在下载队列中");
-        self.enqueue(url, id, automatic)
+        self.enqueue(url, id, Request::Download(automatic))
+    }
+
+    pub fn add_music(&mut self, task: &Task) -> Result<()> {
+        ensure!(needs_music(task), "此图文无需补下载配乐");
+        let url = format!("https://www.douyin.com/note/{}", task.work_id);
+        ensure!(!self.pending(&url, &task.work_id), "此作品已在下载队列中");
+        self.enqueue(url, task.work_id.clone(), Request::Music(task.id))
     }
 
     fn pending(&self, url: &str, work_id: &str) -> bool {
@@ -125,14 +145,14 @@ impl Workers {
         let mut added = 0;
         for (work_id, url) in library::retry_candidates(root)? {
             if !self.pending(&url, &work_id) {
-                self.enqueue(url, work_id, false)?;
+                self.enqueue(url, work_id, Request::Download(false))?;
                 added += 1;
             }
         }
         Ok(added)
     }
 
-    fn enqueue(&mut self, url: String, work_id: String, automatic: bool) -> Result<()> {
+    fn enqueue(&mut self, url: String, work_id: String, request: Request) -> Result<()> {
         self.serial -= 1;
         let task = Task {
             id: self.serial,
@@ -145,7 +165,7 @@ impl Workers {
         };
         let stop = Arc::<AtomicBool>::default();
         self.queue
-            .send((task.clone(), automatic, stop.clone()))
+            .send((task.clone(), request, stop.clone()))
             .map_err(|_| anyhow::anyhow!("下载线程已停止，请重新启动"))?;
         self.active.insert(
             0,
@@ -186,6 +206,7 @@ impl Workers {
         self.social_cancel = Arc::default();
         let stop = self.social_cancel.clone();
         let notify = self.notify.clone();
+        let check_music = !self.checked_music.contains(&id);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(680));
             if stop.load(Ordering::Relaxed) {
@@ -194,10 +215,27 @@ impl Workers {
             let Ok(task) = library::load(&root, id) else {
                 return;
             };
+            // Check an older album once per session. Reuse the same response
+            // to fill metadata, and leave existing offline pages untouched.
+            let mut social = None;
+            if check_music && needs_music(&task) {
+                let result = download::resolve(&task.work_id, "note", &stop).and_then(|info| {
+                    social = Some(info.social.clone());
+                    stage_music(&root, &task, &stop, &info)
+                });
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                notify.send(Event::Music(id, result));
+            }
             let Some(data) = missing_social(
                 &task,
                 &stop,
-                |id, stop| download::resolve_social_for(id, task.album, stop),
+                |id, stop| match social {
+                    Some(value) => Ok(value),
+                    None if check_music && needs_music(&task) => anyhow::bail!("图文信息不可用"),
+                    None => download::resolve_social_for(id, task.album, stop),
+                },
                 download::fetch_image,
             ) else {
                 return;
@@ -207,6 +245,46 @@ impl Workers {
             }
         });
     }
+}
+
+fn needs_music(task: &Task) -> bool {
+    task.album && task.bgm_bytes == 0 && !task.work_id.is_empty() && !task.pages.is_empty()
+}
+
+fn backfill(root: &Path, key: i64, task: &Task, cancel: &AtomicBool, notify: &Notify) -> String {
+    if cancel.load(Ordering::Relaxed) {
+        return "已取消补下载配乐".into();
+    }
+    if !needs_music(task) {
+        return "此图文无需补下载配乐".into();
+    }
+    notify.send(Event::Progress(key, "正在补下载图文配乐".into(), -1.));
+    let result = download::resolve(&task.work_id, "note", cancel)
+        .and_then(|info| stage_music(root, task, cancel, &info))
+        .and_then(|stage| library::attach_bgm(root, task, &stage.path().join("BGM.m4a")));
+    match result {
+        Ok(()) => {
+            notify.send(Event::Social(task.id));
+            format!("已补下载图文配乐  {}", task.title)
+        }
+        Err(error) => format!("图文已保存，配乐未补下载  {error}"),
+    }
+}
+
+fn stage_music(
+    root: &Path,
+    task: &Task,
+    stop: &AtomicBool,
+    info: &download::Info,
+) -> Result<tempfile::TempDir> {
+    ensure!(info.id == task.work_id, "图文作品编号不一致");
+    ensure!(info.has_bgm(), "此图文没有可下载的公开配乐");
+    let stage = tempfile::Builder::new()
+        .prefix(".dy-BGM-")
+        .tempdir_in(root)?;
+    download::save_bgm(info, stage.path(), &root.join("ffmpeg.exe"), stop)?;
+    ensure!(!stop.load(Ordering::Relaxed), "已取消");
+    Ok(stage)
 }
 
 // Selection can fill gaps, but never expires a saved count (including zero)
@@ -282,6 +360,7 @@ fn run(
     notify: &Notify,
 ) -> Result<String> {
     let key = task.id;
+    let mut has_bgm = false;
     let progress = |label: &str, f: f32| notify.send(Event::Progress(key, label.into(), f));
     let outcome = (|| -> Result<Option<String>> {
         ensure!(!cancel.load(Ordering::Relaxed), "已取消");
@@ -297,11 +376,15 @@ fn run(
         task.work_id = id.clone();
         notify.send(Event::Identified(key, id.clone()));
         if let Some(found) = library::existing(root, &id, &task.url)? {
+            if !automatic && needs_music(&found) {
+                return Ok(Some(backfill(root, key, &found, cancel, notify)));
+            }
             return Ok(Some(format!("作品已下载  {}", found.title)));
         }
         progress("正在获取最高画质", -1.);
         let info = download::resolve(&id, &kind, cancel)?;
         ensure!(info.id == id, "解析到的作品 ID 不一致");
+        has_bgm = info.has_bgm();
         task.author = info.author.clone();
         task.author_uid = info.author_uid.clone();
         task.title = info.title.clone();
@@ -354,7 +437,13 @@ fn run(
     // never turn this download into a failed/cancelled record.
     let saved = library::load(root, id)?;
     let notice = if saved.album {
-        String::new()
+        if saved.bgm_bytes > 0 {
+            "，已保存配乐".into()
+        } else if has_bgm {
+            "，配乐下载失败，可右键封面补下载".into()
+        } else {
+            "，未提供可下载的配乐".into()
+        }
     } else {
         progress("视频已保存，正在保存头像和公开评论", -1.);
         metadata::save(root, &saved, cancel)
@@ -441,6 +530,26 @@ mod tests {
             ctx: egui::Context::default(),
             tx,
         }
+    }
+
+    #[test]
+    fn music_retry_requires_a_known_album_with_missing_music() {
+        let mut task = Task {
+            album: true,
+            pages: vec![douyin_saver_rust::model::AlbumPage {
+                name: "01.mp4".into(),
+                bytes: 7,
+            }],
+            ..Default::default()
+        };
+        assert!(!needs_music(&task));
+        task.work_id = "7222211115551111111".into();
+        assert!(needs_music(&task));
+        task.bgm_bytes = 12;
+        assert!(!needs_music(&task));
+        task.bgm_bytes = 0;
+        task.album = false;
+        assert!(!needs_music(&task));
     }
 
     #[test]

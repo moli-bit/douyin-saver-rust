@@ -323,6 +323,25 @@ impl App {
                     }
                 }
                 Event::Social(id) => self.updated(id),
+                Event::Music(id, result) => {
+                    self.workers.checked_music.insert(id);
+                    // Make the filesystem and database change together on the
+                    // app thread, never in a detached worker during shutdown.
+                    let result = result.and_then(|stage| {
+                        let task = library::load(&self.root, id)?;
+                        if task.bgm_bytes == 0 {
+                            library::attach_bgm(&self.root, &task, &stage.path().join("BGM.m4a"))?;
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.updated(id);
+                            self.notice = "已将配乐保存到图文文件夹".into();
+                        }
+                        Err(error) => self.notice = format!("图文未补充配乐  {error}"),
+                    }
+                }
             }
         }
     }

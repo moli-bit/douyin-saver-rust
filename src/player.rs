@@ -139,6 +139,7 @@ fn avatar(bytes: &[u8]) -> Option<ColorImage> {
 #[derive(Default)]
 struct Scene {
     page: usize,
+    manual: bool,
     still: Option<album::Still>,
     image: Option<TextureHandle>,
     poster: Option<TextureHandle>,
@@ -161,6 +162,7 @@ pub struct Player {
     tasks: Vec<Task>,
     current: usize,
     engine: Option<Engine>,
+    music: Option<Engine>,
     scene: Scene,
     swipe: swipe::Swipe,
     previews: preview::Previews,
@@ -182,6 +184,7 @@ impl Default for Player {
             tasks: vec![],
             current: 0,
             engine: None,
+            music: None,
             scene: Scene::default(),
             swipe: Default::default(),
             previews: Default::default(),
@@ -224,11 +227,13 @@ impl Player {
         self.scene = Scene::default();
         self.swipe = Default::default();
         self.previews.prepare(None, None);
+        self.music = None;
         self.engine = None;
     }
 
     pub fn update_task(&mut self, task: &Task) {
         let mut refresh = false;
+        let mut music_changed = false;
         for (index, old) in self.tasks.iter_mut().enumerate() {
             if old.id == task.id {
                 refresh |= old.path != task.path
@@ -236,6 +241,7 @@ impl Player {
                     || old.album != task.album
                     || old.pages != task.pages;
                 if self.current == index {
+                    music_changed = old.bgm_bytes != task.bgm_bytes;
                     if old.social.avatar != task.social.avatar {
                         self.scene.face = None;
                         self.scene.face_attempted = false;
@@ -250,6 +256,10 @@ impl Player {
         if refresh {
             self.prepare_previews();
         }
+        if music_changed && !self.scene.busy {
+            self.load_music(self.status().paused);
+            self.sync_volume();
+        }
     }
 
     pub fn release_for_delete(&mut self, id: i64) {
@@ -257,6 +267,7 @@ impl Player {
             self.swipe = Default::default();
             self.scene.busy = true;
             self.scene.pending_click = None;
+            self.music = None;
             if let Some(engine) = self.engine.as_mut() {
                 engine.stop()
             }
@@ -314,6 +325,7 @@ impl Player {
             ..Scene::default()
         };
         if !playable(task) {
+            self.music = None;
             self.scene.error = Some(
                 if task.album {
                     "图集已移动或没有可播放的页面"
@@ -328,6 +340,7 @@ impl Player {
             return;
         }
         self.actions.push(Action::Selected(task.id));
+        self.load_music(false);
         self.load_media(0, false);
     }
 
@@ -355,7 +368,7 @@ impl Player {
             still.seek(0);
             return;
         }
-        let volume = self.effective_volume();
+        let volume = self.page_volume();
         let Some(engine) = &mut self.engine else {
             return;
         };
@@ -388,14 +401,14 @@ impl Player {
         // Advance within this work before considering the next one. A page
         // change keeps the same comments, social state and work selection.
         let pages = self.tasks[self.current].pages.len();
-        if self.reading_comments() {
+        if self.reading_comments() || self.scene.manual {
             self.repeat();
         } else if self.scene.page + 1 < pages {
-            self.change_page(self.scene.page + 1);
+            self.load_media(self.scene.page + 1, false);
         } else if let Some(next) = self.auto.then(|| self.neighbor(1)).flatten() {
             self.select(next);
         } else if pages > 1 {
-            self.change_page(0);
+            self.load_media(0, false);
         } else {
             self.repeat();
         }
@@ -410,13 +423,18 @@ impl Player {
             } else {
                 self.select(self.current);
             }
-        } else if let Some(still) = &mut self.scene.still {
+            return;
+        }
+        if let Some(music) = &self.music {
+            music.pause(!status.paused);
+        }
+        if let Some(still) = &mut self.scene.still {
             still.toggle();
         } else if status.ended && status.paused {
             self.repeat();
         } else if let Some(v) = &self.engine {
             if status.paused {
-                v.volume(self.effective_volume());
+                v.volume(self.page_volume());
             }
             if status.paused && self.scene.started.is_some() {
                 // A long pause before the first frame is not a decode timeout.
@@ -449,9 +467,7 @@ impl Player {
 
     fn mute(&mut self) {
         self.mute = !self.mute;
-        if let Some(v) = &self.engine {
-            v.volume(self.effective_volume())
-        }
+        self.sync_volume();
     }
 
     fn fullscreen(&mut self, ctx: &egui::Context) {
@@ -550,6 +566,7 @@ impl Player {
     }
 
     fn receive(&mut self, ctx: &egui::Context) -> Status {
+        self.poll_music();
         let Some(v) = &mut self.engine else {
             return Status::default();
         };
@@ -600,7 +617,7 @@ impl Player {
             }
         }
         if let Some(still) = &mut self.scene.still {
-            if self.scene.image.is_some() && !self.scene.busy {
+            if self.scene.image.is_some() && !self.scene.busy && !self.scene.manual {
                 still.tick(ctx.input(|i| i.time), self.rate);
             }
             return still.status();
