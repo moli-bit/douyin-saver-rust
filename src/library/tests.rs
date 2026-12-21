@@ -356,6 +356,60 @@ fn deletion_stops_on_changes_and_rolls_back_on_shell_cancel() -> Result<()> {
 }
 
 #[test]
+fn album_retains_recorded_page_order_and_missing_pages() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    init(root)?;
+    let album = author_dir(root, UID, "小林")?.join("山风");
+    fs::create_dir(&album)?;
+    let names = ["01 山风.jpg", "2 山风.MP4", "10 山风.webp"];
+    for name in names {
+        fs::write(album.join(name), b"page")?;
+    }
+    let id = remember(
+        root,
+        &Task {
+            state: "done".into(),
+            author: "小林".into(),
+            author_uid: UID.into(),
+            work_id: ID.into(),
+            path: Some(album.clone()),
+            ..Default::default()
+        },
+    )?;
+    let task = load(root, id)?;
+    assert!(task.album && task.bytes == 12);
+    assert_eq!(task.pages.len(), 3);
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(task.page_path(i), Some(album.join(name)));
+        assert_eq!(task.pages[i].motion(), i == 1);
+    }
+    assert!(task.page_path(3).is_none());
+    fs::remove_file(album.join(names[0]))?;
+    fs::write(album.join(names[1]), b"changed")?;
+    fs::write(album.join("03 额外.jpg"), b"extra")?;
+    let task = list(root, "", "", 20, 0)?.0.pop().unwrap();
+    assert_eq!(task.pages.len(), 3);
+    assert!(task.page_path(0).is_none());
+    assert!(task.page_path(1).is_none());
+    assert_eq!(task.page_path(2), Some(album.join(names[2])));
+    Ok(())
+}
+
+#[test]
+fn only_supported_plain_files_are_album_pages() {
+    let pages = album_pages(&json!({
+        "../other.jpg": 1, r"..\other.mp4": 1, "NUL.jpg": 1, "file:stream.jpg": 1,
+        "script.exe": 1, "empty.png": 0, "broken.gif": "x",
+        "2.MP4": 7, "1.mp4": 8
+    }));
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].name, "1.mp4");
+    assert!(pages.iter().all(crate::model::AlbumPage::motion));
+    assert!(album_pages(&json!(1234)).is_empty());
+}
+
+#[test]
 fn album_delete_requires_exact_membership() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

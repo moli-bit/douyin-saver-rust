@@ -1,4 +1,5 @@
 //! Only index direct children of an author directory. Never follow Windows junctions.
+use crate::model::{AlbumPage, Task};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -251,6 +252,70 @@ pub(super) fn bytes(sizes: &Value) -> u64 {
                 .fold(0u64, u64::saturating_add)
         })
         .unwrap_or(0)
+}
+
+fn page_name(name: &str) -> bool {
+    plain_name(name)
+        && Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "jpg" | "jpeg" | "mpo" | "png" | "webp" | "gif"
+                )
+            })
+}
+
+/// Use the recorded filenames so missing pages retain their positions and
+/// unrelated files added to the directory never become part of the album.
+pub(super) fn album_pages(sizes: &Value) -> Vec<AlbumPage> {
+    let Some(files) = sizes.as_object() else {
+        return vec![];
+    };
+    let mut pages: Vec<_> = files
+        .iter()
+        .filter(|(name, _)| page_name(name))
+        .filter_map(|(name, n)| {
+            Some(AlbumPage {
+                name: name.clone(),
+                bytes: n.as_u64().filter(|&n| n > 0)?,
+            })
+        })
+        .collect();
+    // The legacy database may have unpadded numbers. Keep filename order for ties.
+    pages.sort_by_key(|page| {
+        let digits = page.name.bytes().take_while(u8::is_ascii_digit).count();
+        page.name[..digits].parse::<u64>().unwrap_or(u64::MAX)
+    });
+    pages
+}
+
+impl AlbumPage {
+    /// Recheck the parent directories and this file just before opening it.
+    pub fn checked_path(&self, album: &Path) -> Option<PathBuf> {
+        if self.bytes == 0 || !page_name(&self.name) {
+            return None;
+        }
+        plain_dir(album.parent()?).ok()?;
+        plain_dir(album).ok()?;
+        let path = album.join(&self.name);
+        let meta = plain(&path).ok()?;
+        if !meta.is_file() || meta.len() != self.bytes {
+            return None;
+        }
+        file_identity(&path).ok()?;
+        Some(path)
+    }
+}
+
+impl Task {
+    pub fn page_path(&self, index: usize) -> Option<PathBuf> {
+        if !self.album {
+            return None;
+        }
+        self.pages.get(index)?.checked_path(self.path.as_deref()?)
+    }
 }
 
 /// Compatible with the previous app's exclusive .dy-*.lock files.
