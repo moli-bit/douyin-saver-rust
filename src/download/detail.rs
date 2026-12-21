@@ -20,6 +20,40 @@ pub(super) struct Slide {
     pub motion: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct Music {
+    pub urls: Vec<String>,
+    pub clip_ms: Option<(u64, u64)>,
+}
+
+// Take only the soundtrack attached to the work itself. A slide's video
+// audio or another playing element on the page need not be the album music.
+fn soundtrack(record: &Value) -> Option<Music> {
+    let music = &record["music"];
+    if [
+        "canNotPlay",
+        "can_not_play",
+        "isRestricted",
+        "is_restricted",
+    ]
+    .iter()
+    .any(|k| music[*k] == true || number(&music[*k]) == Some(1))
+    {
+        return None;
+    }
+    let urls: Vec<_> = urls(first(music, &["playUrl", "play_url"]))
+        .into_iter()
+        .filter(|url| links::music_url(url))
+        .take(3)
+        .collect();
+    let edit = first(record, &["imageAlbumMusicInfo", "image_album_music_info"]);
+    let start = number(first(edit, &["beginTime", "begin_time"])).unwrap_or(0);
+    let clip_ms = number(first(edit, &["endTime", "end_time"]))
+        .filter(|&end| end > start)
+        .map(|end| (start, end));
+    (!urls.is_empty()).then_some(Music { urls, clip_ms })
+}
+
 fn id_string(v: &Value) -> String {
     v.as_str()
         .map(|s| s.trim().to_owned())
@@ -336,6 +370,7 @@ impl Details {
             cover_url: String::new(),
             streams: Vec::new(),
             slides: Vec::new(),
+            music: None,
             referer: format!("https://www.douyin.com/{kind}/{id}"),
             user_agent: text(page, &["ua"]).into(),
         };
@@ -400,6 +435,7 @@ impl Details {
             })
             .max_by_key(|(rank, _, _)| *rank);
         if let Some((_, album, slides)) = album {
+            info.music = soundtrack(album).or_else(|| records.iter().find_map(soundtrack));
             info.title = links::title(text(album, &["itemTitle", "item_title"]));
             info.slides = slides?;
             info.referer = format!("https://www.douyin.com/note/{id}");
@@ -461,6 +497,29 @@ mod tests {
     use super::*;
     use serde_json::json;
     const ID: &str = "7000000000000000001";
+    #[test]
+    fn album_music_only_uses_the_current_works_playable_soundtrack() {
+        let audio = "https://sf6-cdn-tos.douyinstatic.com/track";
+        let mut data = Details::new();
+        data.add(json!({
+            "awemeId":ID, "author":{"nickname":"作者"},
+            "images":[{"video":{"playAddr":"https://v.douyinvod.com/01.mp4"}}],
+            "music":{"playUrl":[{"src":audio},{"src":audio},{"src":"https://invalid.example/a.mp3"}]},
+            "imageAlbumMusicInfo":{"beginTime":1500,"endTime":14027}
+        }), ID);
+        let info = data.info(ID, "note", false, true).unwrap().unwrap();
+        assert!(info.has_bgm());
+        let music = info.music.unwrap();
+        assert_eq!(music.urls, [audio]);
+        assert_eq!(music.clip_ms, Some((1500, 14027)));
+        assert!(soundtrack(&json!({"music":{"play_url":{"url_list":[audio]}}})).is_some());
+        data.records[0]["music"]["canNotPlay"] = json!(true);
+        assert!(!data.add(json!({"awemeId":"999999","music":{"playUrl":audio}}), ID));
+        let unavailable = data.info(ID, "note", false, true).unwrap().unwrap();
+        assert!(!unavailable.has_bgm());
+        assert_eq!(unavailable.slides.len(), 1);
+        assert!(unavailable.slides[0].motion);
+    }
     #[test]
     fn only_the_requested_work_and_its_own_counts() {
         let mut data = Details::new();

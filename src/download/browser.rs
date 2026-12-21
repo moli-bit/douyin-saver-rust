@@ -410,6 +410,22 @@ fn load_page(
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "optional, requires DOUYIN_ALBUM_ID and FFMPEG_EXE"]
+    fn public_album_music() {
+        let id = env::var("DOUYIN_ALBUM_ID").unwrap();
+        let stop = AtomicBool::new(false);
+        let info = load_page(&id, "note", &stop, false, true).unwrap();
+        assert_eq!(info.id, id);
+        assert!(!info.slides.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = std::path::PathBuf::from(env::var_os("FFMPEG_EXE").unwrap());
+        let saved = crate::download::save(&info, dir.path(), &ffmpeg, &stop, &|_, _| {}).unwrap();
+        let track = fs::read(saved.join("BGM.m4a")).unwrap();
+        eprintln!("pages={}, track bytes={}", info.slides.len(), track.len());
+        assert_eq!(&track[4..8], b"ftyp");
+        assert_eq!(fs::read_dir(saved).unwrap().count(), info.slides.len() + 1);
+    }
+    #[test]
     #[ignore = "optional, requires DOUYIN_PUBLIC_ID and a public page"]
     fn public_detail_without_media() {
         let id = env::var("DOUYIN_PUBLIC_ID").expect("set DOUYIN_PUBLIC_ID to a public work ID");

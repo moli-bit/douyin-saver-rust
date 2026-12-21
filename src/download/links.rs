@@ -128,6 +128,21 @@ pub(super) fn trusted_url(raw: &str, hosts: &[&str]) -> Option<Url> {
     Some(u)
 }
 
+pub(super) fn music_url(raw: &str) -> bool {
+    trusted_url(
+        raw,
+        &[
+            "douyinstatic.com",
+            "douyinvod.com",
+            "bytevod.com",
+            "douyin.com",
+            "zjcdn.com",
+            "bytetos.com",
+        ],
+    )
+    .is_some_and(|url| url.path().len() > 1)
+}
+
 pub(super) fn image_url(raw: &str) -> bool {
     trusted_url(
         raw,
@@ -237,6 +252,15 @@ mod tests {
             "https://p3.byteimg.com/clip.mp4?y=1",
         ] {
             assert!(!image_url(raw))
+        }
+        for raw in [
+            "https://douyinstatic.com.invalid.test/track",
+            "https://user@v.douyinvod.com/track",
+            "https://sf6.douyinstatic.com:4430/track",
+            "http://sf6.douyinstatic.com/track",
+            "https://127.0.0.1/track",
+        ] {
+            assert!(!music_url(raw))
         }
         assert!(identify("v.douyin.com/abc/", &AtomicBool::new(true)).is_err());
     }

@@ -24,6 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::{MoveFileW, FILE_ATTRIBUTE_REPARSE_
 
 type Report<'a> = dyn Fn(&str, f32) + 'a;
 
+mod bgm;
+pub use bgm::save_bgm;
+
 pub fn fetch_image(raw: &str) -> Result<Vec<u8>> {
     ensure!(links::image_url(raw), "非官方图片地址");
     let response = client(9)?
@@ -99,16 +102,21 @@ impl Transfer<'_> {
         }
         req
     }
-    fn media_response(&self, url: &str, offset: u64) -> Result<Response> {
+    fn media_response(
+        &self,
+        url: &str,
+        offset: Option<u64>,
+        allowed: fn(&str) -> bool,
+    ) -> Result<Response> {
         let mut u = url.to_owned();
         for _ in 0..4 {
             check(self.cancel)?;
-            ensure!(variants::source(&u).is_some(), "无效的媒体源");
-            let response = self
-                .request(&u)
-                .header(RANGE, format!("bytes={offset}-"))
-                .send()
-                .context("媒体连接失败")?;
+            ensure!(allowed(&u), "无效的媒体源");
+            let mut request = self.request(&u);
+            if let Some(offset) = offset {
+                request = request.header(RANGE, format!("bytes={offset}-"));
+            }
+            let response = request.send().context("媒体连接失败")?;
             if !response.status().is_redirection() {
                 return Ok(response);
             }
@@ -136,7 +144,8 @@ impl Transfer<'_> {
         loop {
             check(self.cancel)?;
             let result = (|| -> Result<bool> {
-                let mut response = self.media_response(raw, offset)?;
+                let mut response =
+                    self.media_response(raw, Some(offset), |u| variants::source(u).is_some())?;
                 let expected = match response.status().as_u16() {
                     200 => {
                         offset = 0;
@@ -365,6 +374,13 @@ impl Transfer<'_> {
                     }
                 }
                 result.with_context(|| format!("第 {index}/{n} 项图片保存失败"))?;
+            }
+        }
+        if self.info.has_bgm() {
+            report("正在保存图文背景音乐", 1.);
+            if save_bgm(self.info, &stage, self.ffmpeg, self.cancel).is_err() {
+                check(self.cancel)?;
+                report("背景音乐暂时不可用，继续保存图文", 1.);
             }
         }
         check(self.cancel)?;
