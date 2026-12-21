@@ -163,13 +163,24 @@ pub fn delete(root: &Path, task: &Task) -> Result<()> {
     })
 }
 
-pub(super) fn delete_with(
+/// Both recycling and attaching a soundtrack modify the whole saved album.
+/// Hold its reservations until the filesystem and all matching rows agree.
+pub(super) struct Saved<'a> {
+    pub tx: rusqlite::Transaction<'a>,
+    pub raw: String,
+    pub ids: Vec<i64>,
+    pub current: bool,
+    pub before: Snapshot,
+    _work: Option<Reservation>,
+    _author: Option<Reservation>,
+}
+
+pub(super) fn lock_saved<'a>(
+    db: &'a mut Connection,
     root: &Path,
     task: &Task,
-    recycle: impl FnOnce(&Path, &Snapshot) -> Result<()>,
-) -> Result<()> {
+) -> Result<Saved<'a>> {
     ensure!(task.id > 0, "无效的任务编号");
-    let mut db = connect(root)?;
     let id = &task.work_id;
     let path = task.path.as_deref().context("未找到作品文件")?;
     ensure!(
@@ -204,7 +215,7 @@ pub(super) fn delete_with(
                     && (!id.is_empty() || r.get::<_, String>(3)? == task.author)
                     && sizes.as_ref().is_none_or(|s| *s == size)
                     && owner.as_ref().is_none_or(|u| *u == uid),
-                "同一位置有冲突的任务记录，已取消删除"
+                "同一位置有冲突的任务记录，已取消操作"
             );
             sizes = Some(size);
             owner = Some(uid);
@@ -217,6 +228,16 @@ pub(super) fn delete_with(
     );
     let owner = owner.context("作品作者记录无效")?;
     let expected = sizes.context("作品大小记录无效")?;
+    ensure!(
+        owner == task.author_uid
+            && task.album == expected.is_object()
+            && (!task.album
+                || (task.bytes == bytes(&expected)
+                    && task.pages == album_pages(&expected)
+                    && task.bgm_bytes == expected[BGM].as_u64().unwrap_or_default())),
+        CHANGED
+    );
+    let mut current = false;
     {
         let mut stmt = tx.prepare(
             "SELECT id,sizes FROM works WHERE replace(path,char(92),'/')=?1 COLLATE NOCASE",
@@ -226,8 +247,9 @@ pub(super) fn delete_with(
             let size: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
             ensure!(
                 !id.is_empty() && row.get::<_, String>(0)? == *id && size == expected,
-                "同一位置有冲突的作品记录，已取消删除"
+                "同一位置有冲突的作品记录，已取消操作"
             );
+            current = true;
         }
     }
     let conflict: bool = tx.query_row(
@@ -235,18 +257,43 @@ pub(super) fn delete_with(
         params![folder, owner],
         |r| r.get(0),
     )?;
-    ensure!(!conflict, "作者目录归属不一致，已取消删除");
+    ensure!(!conflict, "作者目录归属不一致，已取消操作");
     let _author = if owner.is_empty() {
         None
     } else {
         Some(reserve(root, &owner, true)?)
     };
     let before = verify(path, &expected)?;
+    Ok(Saved {
+        tx,
+        raw,
+        ids,
+        current,
+        before,
+        _work,
+        _author,
+    })
+}
 
+pub(super) fn delete_with(
+    root: &Path,
+    task: &Task,
+    recycle: impl FnOnce(&Path, &Snapshot) -> Result<()>,
+) -> Result<()> {
+    let mut db = connect(root)?;
+    let saved = lock_saved(&mut db, root, task)?;
+    let path = task.path.as_deref().context(CHANGED)?;
+    let Saved {
+        tx,
+        raw,
+        ids,
+        before,
+        ..
+    } = saved;
     for key in ids {
         remove_attempt(&tx, key)?;
     }
-    reconcile(root, &tx, id, &raw)?;
+    reconcile(root, &tx, &task.work_id, &raw)?;
     recycle(path, &before)?;
     ensure!(!present(path)?, "未能移入回收站，保留了下载记录");
     tx.commit()

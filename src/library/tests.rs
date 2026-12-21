@@ -410,6 +410,119 @@ fn only_supported_plain_files_are_album_pages() {
 }
 
 #[test]
+fn album_bgm_is_verified_but_never_counted_as_a_page() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (task, staged) = album_for_bgm(root)?;
+    let another = remember(root, &task)?;
+    let album = task.path.as_deref().unwrap();
+    mark(root, task.id, "liked", true)?;
+    let target = album.join(BGM);
+    attach_bgm(root, &task, &staged)?;
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&target)?, b"sound");
+    init(root)?;
+    for copy in [load(root, task.id)?, existing(root, ID, URL)?.unwrap()] {
+        assert_eq!(copy.pages, task.pages);
+        assert_eq!(copy.bgm_bytes, 5);
+        assert_eq!(copy.bytes, task.bytes + 5);
+        assert_eq!(copy.bgm_path().as_ref(), Some(&target));
+        assert!(copy.social.liked && !record_only(root, &copy)?);
+    }
+    assert_eq!(load(root, another)?.bgm_bytes, 5);
+    // New downloads have the soundtrack in place when first registered.
+    let saved = load(root, remember(root, &task)?)?;
+    assert_eq!(saved.bgm_path().as_ref(), Some(&target));
+    assert_eq!(saved.pages, task.pages);
+    fs::write(&staged, b"other")?;
+    assert!(attach_bgm(root, &task, &staged).is_err());
+    assert_eq!(fs::read(&target)?, b"sound");
+    assert!(removal::delete_with(root, &task, |_, _| panic!("stale album")).is_err());
+    fs::write(&target, b"changed")?;
+    assert!(saved.bgm_path().is_none());
+    assert!(record_only(root, &saved)?);
+    Ok(())
+}
+
+fn album_for_bgm(root: &Path) -> Result<(Task, PathBuf)> {
+    init(root)?;
+    let album = author_dir(root, UID, "小林")?.join("风景");
+    fs::create_dir(&album)?;
+    fs::write(album.join("1.jpg"), b"photo")?;
+    fs::write(album.join("2.mp4"), b"motion")?;
+    let id = remember(
+        root,
+        &Task {
+            state: "done".into(),
+            author: "小林".into(),
+            author_uid: UID.into(),
+            work_id: ID.into(),
+            path: Some(album),
+            ..Default::default()
+        },
+    )?;
+    let stage = root.join(".dy-BGM-test");
+    fs::create_dir(&stage)?;
+    let staged = stage.join(BGM);
+    fs::write(&staged, b"sound")?;
+    Ok((load(root, id)?, staged))
+}
+
+#[test]
+fn bgm_backfill_only_updates_the_selected_copy() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (task, staged) = album_for_bgm(root)?;
+    let mut other = task.clone();
+    let path = task.path.as_ref().unwrap().with_file_name("风景 (2)");
+    fs::create_dir(&path)?;
+    fs::write(path.join("1.png"), b"another")?;
+    other.path = Some(path.clone());
+    let latest = remember(root, &other)?;
+
+    let lock = reserve(root, ID, false)?;
+    assert!(attach_bgm(root, &task, &staged).is_err());
+    drop(lock);
+    attach_bgm(root, &task, &staged)?;
+    assert_eq!(load(root, task.id)?.bgm_bytes, 5);
+    let active = existing(root, ID, URL)?.unwrap();
+    assert_eq!(active.id, latest);
+    assert_eq!(active.bgm_bytes, 0);
+    assert!(!path.join(BGM).exists());
+    Ok(())
+}
+
+#[test]
+fn bgm_rejects_changes_and_restores_file_on_commit_failure() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (task, staged) = album_for_bgm(root)?;
+    let path = task.path.as_ref().unwrap();
+    let extra = path.join(BGM);
+    fs::write(&extra, b"original")?;
+    assert!(attach_bgm(root, &task, &staged).is_err());
+    assert_eq!(fs::read(&extra)?, b"original");
+    fs::remove_file(&extra)?;
+    fs::write(path.join("1.jpg"), b"changed")?;
+    assert!(attach_bgm(root, &task, &staged).is_err());
+    fs::write(path.join("1.jpg"), b"photo")?;
+    // Defer the constraint until the file has been published, then fail COMMIT.
+    let db = connect(root)?;
+    db.execute_batch(
+        "CREATE TABLE fail_bgm(work TEXT REFERENCES works(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_bgm AFTER UPDATE OF sizes ON works
+         BEGIN INSERT INTO fail_bgm VALUES('missing'); END;",
+    )?;
+    let error = attach_bgm(root, &task, &staged).unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error:#}");
+    assert!(!extra.exists());
+    assert_eq!(fs::read(&staged)?, b"sound");
+    assert_eq!(load(root, task.id)?.bgm_bytes, 0);
+    assert_eq!(existing(root, ID, URL)?.unwrap().bgm_bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn album_delete_requires_exact_membership() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

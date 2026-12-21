@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::path::{Path, PathBuf};
 
+pub(super) const BGM: &str = "BGM.m4a";
+
 pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('0')
@@ -199,7 +201,30 @@ pub(super) fn file_identity(path: &Path) -> Result<(u64, u64)> {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(super) struct Snapshot {
     pub sizes: Value,
-    identities: BTreeMap<String, (u64, u64, std::time::SystemTime)>,
+    identities: BTreeMap<String, FileId>,
+}
+
+type FileId = (u64, u64, std::time::SystemTime);
+
+fn inspect_file(path: &Path) -> Result<(u64, FileId)> {
+    let m = plain(path)?;
+    ensure!(m.is_file() && m.len() > 0, "文件不完整");
+    let (volume, id) = file_identity(path)?;
+    Ok((m.len(), (volume, id, m.modified()?)))
+}
+
+impl Snapshot {
+    pub(super) fn add_bgm(&mut self, staged: &Path) -> Result<()> {
+        let (len, id) = inspect_file(staged)?;
+        self.sizes[BGM] = Value::from(len);
+        self.identities.insert(BGM.into(), id);
+        Ok(())
+    }
+
+    pub(super) fn same_bgm(&self, path: &Path) -> bool {
+        inspect_file(path)
+            .is_ok_and(|(len, id)| self.sizes[BGM] == len && self.identities.get(BGM) == Some(&id))
+    }
 }
 
 pub(super) fn snapshot(path: &Path) -> Result<Snapshot> {
@@ -207,11 +232,9 @@ pub(super) fn snapshot(path: &Path) -> Result<Snapshot> {
     let meta = plain(path)?;
     let mut identities = BTreeMap::new();
     let mut inspect = |p: &Path| -> Result<u64> {
-        let m = plain(p)?;
-        ensure!(m.is_file() && m.len() > 0, "文件不完整");
-        let (volume, id) = file_identity(p)?;
-        identities.insert(entry_name(p)?.to_owned(), (volume, id, m.modified()?));
-        Ok(m.len())
+        let (len, id) = inspect_file(p)?;
+        identities.insert(entry_name(p)?.to_owned(), id);
+        Ok(len)
     };
     let sizes = if meta.is_dir() {
         let mut sizes = serde_json::Map::new();
@@ -291,21 +314,24 @@ pub(super) fn album_pages(sizes: &Value) -> Vec<AlbumPage> {
     pages
 }
 
+fn checked_album_file(album: &Path, name: &str, bytes: u64) -> Option<PathBuf> {
+    if bytes == 0 {
+        return None;
+    }
+    plain_dir(album.parent()?).ok()?;
+    plain_dir(album).ok()?;
+    let path = album.join(name);
+    let (len, _) = inspect_file(&path).ok()?;
+    (len == bytes).then_some(path)
+}
+
 impl AlbumPage {
     /// Recheck the parent directories and this file just before opening it.
     pub fn checked_path(&self, album: &Path) -> Option<PathBuf> {
-        if self.bytes == 0 || !page_name(&self.name) {
+        if !page_name(&self.name) {
             return None;
         }
-        plain_dir(album.parent()?).ok()?;
-        plain_dir(album).ok()?;
-        let path = album.join(&self.name);
-        let meta = plain(&path).ok()?;
-        if !meta.is_file() || meta.len() != self.bytes {
-            return None;
-        }
-        file_identity(&path).ok()?;
-        Some(path)
+        checked_album_file(album, &self.name, self.bytes)
     }
 }
 
@@ -315,6 +341,13 @@ impl Task {
             return None;
         }
         self.pages.get(index)?.checked_path(self.path.as_deref()?)
+    }
+
+    pub fn bgm_path(&self) -> Option<PathBuf> {
+        if !self.album {
+            return None;
+        }
+        checked_album_file(self.path.as_deref()?, BGM, self.bgm_bytes)
     }
 }
 
