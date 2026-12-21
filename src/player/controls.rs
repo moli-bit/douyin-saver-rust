@@ -61,10 +61,10 @@ fn arrow_bounds(scene: Rect, scale: f32) -> [Rect; 2] {
     // Leave the social rail clear, even at the narrowest portrait size.
     let inset = scene.width() * 0.12;
     [
-        scene.left() + inset.max(32. * scale),
-        scene.right() - inset.max(96. * scale),
+        scene.left() + inset.max(38. * scale),
+        scene.right() - inset.max(102. * scale),
     ]
-    .map(|x| Rect::from_center_size(pos2(x, scene.center().y), vec2(44., 44.) * scale))
+    .map(|x| Rect::from_center_size(pos2(x, scene.center().y), vec2(58., 58.) * scale))
 }
 
 // Each page has an equal share of the track, independent of its duration.
@@ -91,6 +91,13 @@ struct Bar {
 }
 
 impl Bar {
+    fn manual_label(&self) -> Rect {
+        Rect::from_center_size(
+            self.play + vec2(63., 0.) * self.scale,
+            vec2(90., 26.) * self.scale,
+        )
+    }
+
     fn begin(ui: &Ui, r: Rect, top: f32, status: &Status, scale: f32) -> Self {
         ui.painter().rect_filled(
             Rect::from_min_max(pos2(r.left(), top), r.max),
@@ -205,23 +212,22 @@ impl Player {
             let c = rect.center();
             let hot = response.hovered();
             let p = ui.painter();
-            p.circle_filled(
+            p.circle(
                 c,
-                18. * scale,
-                Color32::from_black_alpha(if hot { 164 } else { 82 }),
+                28. * scale,
+                Color32::from_black_alpha(if hot { 128 } else { 66 }),
+                Stroke::new(scale, Color32::from_white_alpha(if hot { 90 } else { 38 })),
             );
-            let dx = 3.4 * delta as f32 * scale;
-            p.add(egui::Shape::line(
-                vec![
-                    c - vec2(dx, 7. * scale),
-                    c + vec2(dx, 0.),
-                    c + vec2(-dx, 7. * scale),
-                ],
-                Stroke::new(
-                    2.6 * scale,
-                    Color32::from_white_alpha(if hot { 255 } else { 188 }),
-                ),
-            ));
+            let color = if hot { WHITE } else { Color32::from_gray(152) };
+            let dx = 3.8 * delta as f32 * scale;
+            let tip = c + vec2(dx, 0.);
+            let stroke = Stroke::new(4. * scale, color);
+            for dy in [-8.25, 8.25] {
+                let end = c + vec2(-dx, dy * scale);
+                p.line_segment([end, tip], stroke);
+                p.circle_filled(end, stroke.width / 2., color);
+            }
+            p.circle_filled(tip, stroke.width / 2., color);
         }
         over
     }
@@ -373,17 +379,18 @@ impl Player {
                 self.scene.preview_seek = Some(f)
             }
             if response.clicked() || response.drag_stopped() {
-                if active {
+                if active && !self.scene.manual {
                     self.seek(status, ms);
-                } else {
+                } else if !active {
                     self.change_page(page);
+                    return false;
                 }
             }
             if hovered {
                 let x = bounds.left() + f * bounds.width();
                 let stamp = if count < 2 {
                     clock(ms)
-                } else if active && length > 0 {
+                } else if active && length > 0 && !self.scene.manual {
                     format!("第 {} 页  ·  {}", page + 1, clock(ms))
                 } else {
                     format!("第 {} 页", page + 1)
@@ -424,11 +431,7 @@ impl Player {
             let volume =
                 (((pt.x - bounds.left()) / bounds.width()).clamp(0., 1.) * 100.).round() as i32;
             if volume != self.volume || self.mute {
-                self.volume = volume;
-                self.mute = false;
-                if let Some(engine) = &self.engine {
-                    engine.volume(volume)
-                }
+                self.set_volume(volume);
             }
         }
     }
@@ -436,6 +439,18 @@ impl Player {
     pub(super) fn controls(&mut self, ui: &Ui, r: Rect, top: f32, status: &Status, scale: f32) {
         let bar = Bar::begin(ui, r, top, status, scale);
         let hovered = self.progress_input(ui, bar.slider, status, scale);
+        if self.scene.manual {
+            let label = bar.manual_label();
+            if button(
+                ui,
+                label.center(),
+                label.width() / scale,
+                scale,
+                "恢复自动翻页",
+            ) {
+                self.resume_pages();
+            }
+        }
         if button(ui, bar.play, 32., scale, "播放 / 暂停  空格") {
             self.toggle(status)
         }
@@ -450,14 +465,12 @@ impl Player {
         }
         if button(ui, bar.rate, 51., scale, "切换播放速度") {
             let speeds = [0.5, 0.75, 1., 1.25, 1.5, 2., 3.];
-            self.rate = speeds
+            let rate = speeds
                 .iter()
                 .copied()
                 .find(|r| *r > self.rate)
                 .unwrap_or(speeds[0]);
-            if let Some(engine) = &self.engine {
-                engine.rate(self.rate)
-            }
+            self.set_rate(rate);
         }
         if button(
             ui,
@@ -475,13 +488,13 @@ impl Player {
         self.paint_bar(ui, &bar, status, self.current, hovered, t);
     }
 
-    // Paint only, so a gesture cannot activate controls in either moving frame.
-    fn paint_bar(&self, ui: &Ui, bar: &Bar, status: &Status, index: usize, hovered: bool, t: f32) {
+    fn paint_timeline(&self, ui: &Ui, bar: &Bar, status: &Status, index: usize, hovered: bool) {
         let p = ui.painter();
         let scale = bar.scale;
         let bounds = bar.slider;
         let length = status.duration;
         let current_task = index == self.current;
+        let manual = current_task && self.scene.manual;
         let count = self.tasks[index].pages.len().max(1);
         let page = if current_task { self.scene.page } else { 0 };
         let played = if length > 0 {
@@ -495,7 +508,7 @@ impl Player {
             .filter(|_| hovered)
             .map(|f| page_at(f, count))
             .unwrap_or((page, played));
-        let h = if hovered { 5.0 } else { 2.4 };
+        let h = if hovered && !manual { 5.0 } else { 2.4 };
         let pitch = bounds.width() / count as f32;
         let gap = if count > 1 {
             (4. * scale).min(pitch * 0.22)
@@ -505,16 +518,19 @@ impl Player {
         for i in 0..count {
             let center = pos2(bounds.left() + (i as f32 + 0.5) * pitch, bounds.center().y);
             let track = Rect::from_center_size(center, vec2(pitch - gap, h * scale));
+            // Manual mode keeps the same page hit targets. The selected
+            // segment stays solid even while a motion page loops.
+            let lit = if manual { i == page } else { i < target };
             p.rect_filled(
                 track,
                 4,
-                if i < target {
+                if lit {
                     WHITE
                 } else {
                     Color32::from_white_alpha(90)
                 },
             );
-            if i == target {
+            if !manual && i == target {
                 let x = track.left() + ratio * track.width();
                 p.rect_filled(
                     Rect::from_min_max(track.min, pos2(x, track.bottom())),
@@ -530,14 +546,14 @@ impl Player {
                 }
             }
         }
+        if manual {
+            return;
+        }
         let current = if target == page {
             (ratio as f64 * length as f64).round() as i64
         } else {
             status.time
         };
-        let playing =
-            current_task && !(status.ended || status.paused || self.scene.error.is_some());
-        art::play(p, bar.play, 17. * scale, playing, WHITE);
         let stamp = if length > 0 {
             format!("{} / {}", clock(current), clock(length))
         } else {
@@ -552,6 +568,31 @@ impl Player {
             WHITE,
             false,
         );
+    }
+
+    // Paint only, so a gesture cannot activate controls in either moving frame.
+    fn paint_bar(&self, ui: &Ui, bar: &Bar, status: &Status, index: usize, hovered: bool, t: f32) {
+        let p = ui.painter();
+        let scale = bar.scale;
+        let current = index == self.current;
+        let playing = current && !(status.ended || status.paused || self.scene.error.is_some());
+        art::play(p, bar.play, 17. * scale, playing, WHITE);
+        self.paint_timeline(ui, bar, status, index, hovered);
+        if current && self.scene.manual {
+            let rect = bar.manual_label();
+            let count = self.tasks[index].pages.len();
+            let label = format!("手动翻页  {}/{}", self.scene.page + 1, count);
+            p.rect_filled(rect, 6, Color32::from_white_alpha(28));
+            art::text(
+                p,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &label,
+                if count < 100 { 12. } else { 10. } * scale,
+                WHITE,
+                false,
+            );
+        }
         art::full(p, bar.full, 17. * scale, self.fullscreen);
         if let Some(bounds) = bar.volume {
             let c = bounds.center();
@@ -662,8 +703,89 @@ mod tests {
         assert!(player.scene.preview_seek.is_some());
         frame(&mut player, &ctx, 0.3, vec![pointer(end, false)]);
         assert_eq!(player.scene.page, 2);
+        assert!(player.scene.manual);
         assert!(player.scene.preview_seek.is_none());
         assert!(player.actions.is_empty());
+    }
+
+    #[test]
+    fn manual_segments_remain_clickable_and_the_label_restores_auto() {
+        use super::super::tests::{click, frame};
+        use crate::model::{AlbumPage, Task};
+        let ctx = egui::Context::default();
+        let mut player = Player::default();
+        player.tasks.push(Task {
+            album: true,
+            pages: vec![AlbumPage::default(); 3],
+            ..Default::default()
+        });
+        player.scene.page = 1;
+        player.scene.manual = true;
+        frame(&mut player, &ctx, 0., vec![]);
+        let first = pos2(70., ctx.screen_rect().bottom() - 45.);
+        click(&mut player, &ctx, 0.1, first);
+        assert_eq!(player.scene.page, 0);
+        assert!(player.scene.manual);
+        click(&mut player, &ctx, 0.3, pos2(360., first.y));
+        assert_eq!(player.scene.page, 2);
+        assert!(player.scene.manual);
+        click(&mut player, &ctx, 0.5, pos2(84., first.y + 24.));
+        assert!(!player.scene.manual);
+        frame(&mut player, &ctx, 0.6, vec![]);
+        click(&mut player, &ctx, 0.9, first);
+        assert_eq!(player.scene.page, 0);
+        assert!(player.scene.manual);
+    }
+
+    #[test]
+    fn manual_segments_do_not_fill_as_the_motion_page_plays() {
+        use crate::model::{AlbumPage, Task};
+        let ctx = egui::Context::default();
+        let mut player = Player::default();
+        player.tasks.push(Task {
+            album: true,
+            pages: vec![
+                AlbumPage {
+                    name: "01.mp4".into(),
+                    bytes: 7
+                };
+                3
+            ],
+            ..Default::default()
+        });
+        player.scene.manual = true;
+        player.scene.page = 1;
+        let tracks = |time| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let status = Status {
+                        time,
+                        duration: 5_000,
+                        ..Default::default()
+                    };
+                    let r = Rect::from_min_size(Pos2::ZERO, vec2(420., 745.));
+                    let bar = Bar::begin(ui, r, 700., &status, 1.);
+                    player.paint_bar(ui, &bar, &status, 0, false, 0.);
+                });
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if (r.rect.center().y - 700.).abs() < 0.1 => {
+                        Some((r.rect, r.fill))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let start = tracks(0);
+        assert_eq!(start, tracks(4_900));
+        assert_eq!(start.len(), 3);
+        assert_eq!(start[1].1, WHITE);
+        assert_eq!(start[0].1, start[2].1);
+        assert_ne!(start[0].1, WHITE);
+        assert!(start[0].0.right() < start[1].0.left());
+        assert!(start[1].0.right() < start[2].0.left());
     }
 
     #[test]

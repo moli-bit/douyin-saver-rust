@@ -57,6 +57,7 @@ table! {
     new: fn(i32,*const *const c_char) -> Ptr;
     release: fn(Ptr);
     media_new_path: fn(Ptr,*const c_char) -> Ptr;
+    media_add_option: fn(Ptr,*const c_char);
     media_release: fn(Ptr);
     media_player_new: fn(Ptr) -> Ptr;
     media_player_release: fn(Ptr);
@@ -223,6 +224,7 @@ struct Native {
     vlc: Vlc,
     instance: Ptr,
     player: Ptr,
+    audio_only: bool,
     slot: Option<Arc<Slot>>,
 }
 
@@ -255,6 +257,7 @@ impl Native {
                 vlc,
                 instance,
                 player,
+                audio_only: false,
                 slot: None,
             })
         }
@@ -272,22 +275,29 @@ impl Native {
 
     fn load(&mut self, path: &Path, slot: &Slot) -> Result<()> {
         self.stop();
+        self.audio_only = path.file_name().is_some_and(|s| s == "BGM.m4a");
         if !path.is_file()
-            || !path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
+            || !self.audio_only
+                && !path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
         {
-            bail!("找不到本地视频文件")
+            bail!("找不到本地媒体文件")
         }
-        if let Some(size) = crate::library::dimensions(path) {
-            let _ = slot.display_size.set(size);
+        if !self.audio_only {
+            if let Some(size) = crate::library::dimensions(path) {
+                let _ = slot.display_size.set(size);
+            }
         }
         let path = CString::new(path.to_string_lossy().as_bytes())?;
         unsafe {
             let v = &self.vlc;
             let m = (v.media_new_path)(self.instance, path.as_ptr());
             if m.is_null() {
-                bail!("无法读取视频文件")
+                bail!("无法读取媒体文件")
+            }
+            if self.audio_only {
+                (v.media_add_option)(m, c":no-video".as_ptr());
             }
             (v.media_player_set_media)(self.player, m);
             (v.media_release)(m);
@@ -339,7 +349,10 @@ impl Native {
             let pause_requested = slot.pause_requested.load(Ordering::Relaxed);
             // Pausing VLC before its first frame can leave a newly selected
             // motion page blank until the user resumes.
-            if state == 3 && pause_requested && slot.decoded.load(Ordering::Relaxed) {
+            if state == 3
+                && pause_requested
+                && (self.audio_only || slot.decoded.load(Ordering::Relaxed))
+            {
                 (v.media_player_set_pause)(p, 1);
             }
             let mut status = guard(&slot.status);

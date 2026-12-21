@@ -60,7 +60,80 @@ impl Player {
 
     pub(super) fn change_page(&mut self, index: usize) {
         if !self.scene.busy && index < self.tasks[self.current].pages.len() {
+            if index != self.scene.page {
+                self.scene.manual = true;
+            }
             self.load_media(index, self.status().paused);
+        }
+    }
+
+    pub(super) fn resume_pages(&mut self) {
+        self.scene.manual = false;
+        if let Some(still) = &mut self.scene.still {
+            still.seek(0);
+        }
+    }
+
+    // The album soundtrack belongs to the work, not the current page. Load
+    // it only on selection or when an older album receives its missing file.
+    pub(super) fn load_music(&mut self, paused: bool) {
+        let Some(path) = self.tasks[self.current].bgm_path() else {
+            self.music = None;
+            return;
+        };
+        let volume = self.effective_volume();
+        let music = self.music.get_or_insert_with(Engine::new);
+        music.play(path, volume, self.rate);
+        if paused {
+            music.pause(true);
+        }
+    }
+
+    pub(super) fn poll_music(&mut self) {
+        let Some(music) = &self.music else { return };
+        let state = music.status();
+        if state.error.is_some()
+            || (state.ended
+                && (state.duration <= 0 || self.tasks[self.current].bgm_path().is_none()))
+        {
+            // An unavailable soundtrack should never block the pictures.
+            self.music = None;
+            self.sync_volume();
+        } else if state.ended && !state.paused && !self.scene.busy {
+            let volume = self.effective_volume();
+            if let Some(music) = &mut self.music {
+                music.repeat(volume, self.rate);
+            }
+        }
+    }
+
+    pub(super) fn page_volume(&self) -> i32 {
+        if self.music.is_some() {
+            0
+        } else {
+            self.effective_volume()
+        }
+    }
+
+    pub(super) fn sync_volume(&self) {
+        if let Some(engine) = &self.engine {
+            engine.volume(self.page_volume());
+        }
+        if let Some(music) = &self.music {
+            music.volume(self.effective_volume());
+        }
+    }
+
+    pub(super) fn set_volume(&mut self, volume: i32) {
+        self.volume = volume;
+        self.mute = false;
+        self.sync_volume();
+    }
+
+    pub(super) fn set_rate(&mut self, rate: f32) {
+        self.rate = rate;
+        for player in [&self.engine, &self.music].into_iter().flatten() {
+            player.rate(rate);
         }
     }
 
@@ -93,7 +166,7 @@ impl Player {
         } else {
             task.path.clone().expect("playable video")
         };
-        let volume = self.effective_volume();
+        let volume = self.page_volume();
         let engine = self.engine.get_or_insert_with(Engine::new);
         self.scene.started = Some(Instant::now());
         if task.album && !task.pages[index].motion() {
@@ -181,6 +254,9 @@ mod tests {
         assert_eq!(p.scene.image.as_ref().unwrap().size(), [20, 30]);
         click(&mut p, &ctx, 0.3, pos2(50., 347.));
         assert_eq!(p.scene.page, 0);
+        assert!(p.scene.manual);
+        p.resume_pages();
+        frame(&mut p, &ctx, 0.35, vec![]);
         click(&mut p, &ctx, 0.4, pos2(362., 702.));
         assert_eq!(p.scene.page, 2);
         frame(&mut p, &ctx, 0.5, vec![key(Key::ArrowRight)]);
@@ -204,11 +280,13 @@ mod tests {
         frame(&mut p, &ctx, 0.8, vec![button(b, false)]);
         wait_frame(&mut p, &ctx, 0.9);
         assert_eq!((p.current, p.scene.page), (0, 0));
+        assert!(p.scene.manual);
         assert!(p.scene.pending_click.is_none());
         assert_eq!(p.actions, [Action::Selected(1)]);
         frame(&mut p, &ctx, 1., vec![key(Key::ArrowDown)]);
         frame(&mut p, &ctx, 1.3, vec![]);
         assert_eq!((p.current, p.scene.page), (1, 0));
+        assert!(!p.scene.manual);
         assert_eq!(p.actions, [Action::Selected(1), Action::Selected(2)]);
     }
 
@@ -245,6 +323,8 @@ mod tests {
         assert!(p.status().paused);
         frame(&mut p, &ctx, 15., vec![key(Key::Space)]);
         assert!(!p.status().paused);
+        assert!(p.scene.manual);
+        p.resume_pages();
         p.rate = 2.;
         frame(&mut p, &ctx, 15.1, vec![]);
         frame(&mut p, &ctx, 17.7, vec![]);
@@ -281,6 +361,99 @@ mod tests {
     }
 
     #[test]
+    fn manual_page_stays_put_even_with_continuous_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Player::default();
+        p.auto = true;
+        p.open(vec![album(dir.path(), 1, 2), album(dir.path(), 2, 1)], 1);
+        wait_frame(&mut p, &ctx, 0.);
+        frame(&mut p, &ctx, 5.1, vec![]);
+        assert_eq!(p.scene.page, 1);
+        assert!(!p.scene.manual);
+        frame(&mut p, &ctx, 5.2, vec![key(Key::ArrowLeft)]);
+        wait_frame(&mut p, &ctx, 5.3);
+        frame(&mut p, &ctx, 30., vec![]);
+        assert!(p.scene.manual);
+        assert_eq!((p.current, p.scene.page, p.status().time), (0, 0, 0));
+        p.turn_page(1);
+        wait_frame(&mut p, &ctx, 31.);
+        frame(&mut p, &ctx, 60., vec![]);
+        assert_eq!((p.current, p.scene.page), (0, 1));
+        p.resume_pages();
+        frame(&mut p, &ctx, 61., vec![]);
+        frame(&mut p, &ctx, 66.1, vec![]);
+        assert_eq!((p.current, p.scene.page), (1, 0));
+        assert!(!p.scene.manual);
+    }
+
+    #[test]
+    #[ignore = "Requires FFMPEG_EXE and TEST_VLC"]
+    fn music_keeps_position_across_pages_pauses_loops_and_stops_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut a = album(dir.path(), 1, 2);
+        let track = a.path.as_ref().unwrap().join("BGM.m4a");
+        let status = std::process::Command::new(std::env::var_os("FFMPEG_EXE").unwrap())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&track)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        a.bgm_bytes = track.metadata().unwrap().len();
+        let mut p = Player::default();
+        p.music = Some(Engine::start(
+            std::env::var_os("TEST_VLC").unwrap().into(),
+            true,
+        ));
+        p.open(vec![a, album(dir.path(), 2, 1)], 1);
+        wait_frame(&mut p, &ctx, 0.);
+        let wait = |p: &Player, predicate: fn(&Status) -> bool| {
+            let start = Instant::now();
+            loop {
+                let s = p.music.as_ref().unwrap().status();
+                assert!(
+                    s.error.is_none() && start.elapsed() < Duration::from_secs(6),
+                    "{s:?}"
+                );
+                if predicate(&s) {
+                    return s;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let before = wait(&p, |s| s.time > 0 && s.duration > 0);
+        p.turn_page(1);
+        wait_frame(&mut p, &ctx, 0.5);
+        assert!(p.music.as_ref().unwrap().status().time >= before.time);
+        p.toggle(&p.status());
+        assert!(p.music.as_ref().unwrap().status().paused);
+        p.mute();
+        assert_eq!(p.effective_volume(), 0);
+        p.set_volume(41);
+        assert_eq!((p.page_volume(), p.effective_volume()), (0, 41));
+        p.set_rate(1.5);
+        p.toggle(&p.status());
+        wait(&p, |s| s.ended);
+        frame(&mut p, &ctx, 10., vec![]);
+        wait(&p, |s| !s.ended && s.time > 0);
+        assert_eq!((p.current, p.scene.page), (0, 1));
+        p.select(1);
+        assert!(p.music.is_none());
+        assert_eq!(p.page_volume(), 41);
+        p.close();
+    }
+
+    #[test]
     #[ignore = "Requires TEST_VLC and a complete offline TEST_ALBUM_ROOT library"]
     fn saved_albums_decode_in_recorded_order() {
         let root = std::path::PathBuf::from(std::env::var_os("TEST_ALBUM_ROOT").unwrap());
@@ -297,7 +470,28 @@ mod tests {
             let id = task.id;
             let count = task.pages.len();
             assert!(count > 0);
+            let has_music = task.bgm_bytes != 0;
+            if has_music {
+                p.music = Some(Engine::start(
+                    std::env::var_os("TEST_VLC").unwrap().into(),
+                    true,
+                ));
+            }
             p.open(vec![task], id);
+            if has_music {
+                let start = Instant::now();
+                loop {
+                    let status = p.music.as_ref().unwrap().status();
+                    assert!(
+                        status.error.is_none() && start.elapsed() < Duration::from_secs(5),
+                        "{status:?}"
+                    );
+                    if status.time > 0 && status.duration > 0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
             for i in 0..count {
                 if i > 0 {
                     p.turn_page(1);
@@ -309,7 +503,7 @@ mod tests {
             }
             assert_eq!(std::mem::take(&mut p.actions), [Action::Selected(id)]);
             eprintln!(
-                "Decoded {count} pages, {} MP4",
+                "Decoded {count} pages, {} MP4, music={has_music}",
                 p.tasks[0].pages.iter().filter(|p| p.motion()).count()
             );
         }
@@ -358,6 +552,19 @@ mod tests {
         let start = Instant::now();
         while p.status().time == 0 || p.status().paused {
             assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(20));
+        }
+        p.seek(&p.status(), p.status().duration - 400);
+        while !p.scene.reported_end {
+            frame(&mut p, &ctx, 2. + start.elapsed().as_secs_f64(), vec![]);
+            assert_eq!(p.scene.page, 1);
+            assert!(start.elapsed() < Duration::from_secs(6));
+            thread::sleep(Duration::from_millis(16));
+        }
+        wait_frame(&mut p, &ctx, 2. + start.elapsed().as_secs_f64());
+        p.resume_pages();
+        while p.status().time == 0 {
+            assert!(start.elapsed() < Duration::from_secs(7));
             thread::sleep(Duration::from_millis(20));
         }
         p.seek(&p.status(), p.status().duration - 400);
