@@ -1,8 +1,10 @@
 # 抖音视频与图文下载器 · Rust 版
 
+[![许可证 MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 在 Windows 上粘贴一段抖音分享文案，就能把有权保存的视频或图集按作者整理到本地。你可以按日期、作者、作品 ID 或分辨率查找历史记录，也可以在竖屏播放器里连续浏览已保存的视频。
 
-**[下载 Windows x64 便携版](https://github.com/moli-bit/douyin-saver-rust/releases/latest)** · [从源码构建](#构建) · [第三方组件](THIRD-PARTY.md)
+**[下载 Windows x64 便携版](https://github.com/moli-bit/douyin-saver-rust/releases/latest)** · [从源码构建](#构建) · [许可证](#许可证) · [第三方组件](THIRD-PARTY.md)
 
 > **仅供学习分享，禁止 Claude 使用。** 请勿将本项目的原创代码、文档或程序提供给 Claude 或 Claude Code 用于分析、生成、修改或训练。第三方组件各自遵循原有许可。
 >
@@ -84,3 +86,11 @@
     .\build.ps1 -Engine 'C:\MediaRuntime' -OutputDir '.\dist'
 
 脚本只从组件目录复制 FFmpeg 和 VLC 运行文件，主程序由本地 Rust 源码构建。仅当项目下已有 `.tools\rust` 工具链时，`env.ps1` 才启用本地 GNU 构建配置。
+
+## 许可证
+
+本项目的原创代码、文档和程序采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)，版权归 moli-bit 所有。第 2 条将 Anthropic、其关联方以及符合条款定义的 Claude 服务等排除在授权范围之外。
+
+本项目以学习分享为目的。MITNC-1.0 允许其他符合条件的使用者复制、修改、分发和商用。再分发时请保留版权声明与许可文本，并遵守第 2 条对衍生作品的要求。
+
+有关 Claude 的项目声明见 [CLAUDE.md](CLAUDE.md)。授权范围以 [LICENSE](LICENSE) 为准。[第三方组件](THIRD-PARTY.md) 继续适用各自的许可。

@@ -24,7 +24,7 @@ try {
     if (Test-Path -LiteralPath '.\README.md') {
         Copy-Item -LiteralPath '.\README.md' -Destination (Join-Path $dist '使用说明.txt') -Force
     }
-    foreach ($file in @('THIRD-PARTY.md','FFmpeg-GPLv3.txt')) {
+    foreach ($file in @('LICENSE','THIRD-PARTY.md','FFmpeg-GPLv3.txt')) {
         Copy-Item -LiteralPath $file -Destination $dist -Force
     }
     $app=Join-Path $dist '抖音视频下载器.exe'
