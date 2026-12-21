@@ -123,10 +123,7 @@ impl History {
         } else {
             self.rows.iter().map(|(t, _)| t.clone()).collect()
         };
-        Ok(list
-            .into_iter()
-            .filter(|t| !t.album && present(t))
-            .collect())
+        Ok(list.into_iter().filter(present).collect())
     }
 }
 struct App {

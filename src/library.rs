@@ -148,6 +148,7 @@ fn task_from_row(root: &Path, r: &Row<'_>) -> rusqlite::Result<Task> {
         path,
         bytes: bytes(&sizes),
         album,
+        pages: album_pages(&sizes),
         resolution: r.get(12)?,
         social: Social {
             likes: r.get(13)?,

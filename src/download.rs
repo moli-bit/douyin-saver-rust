@@ -39,7 +39,12 @@ pub fn resolve(id: &str, kind: &str, cancel: &AtomicBool) -> Result<Info> {
 }
 
 pub fn resolve_social(id: &str, cancel: &AtomicBool) -> Result<Social> {
-    Ok(browser::load(id, "video", cancel, true)?.social)
+    resolve_social_for(id, false, cancel)
+}
+
+pub fn resolve_social_for(id: &str, album: bool, cancel: &AtomicBool) -> Result<Social> {
+    let kind = if album { "note" } else { "video" };
+    Ok(browser::load(id, kind, cancel, true)?.social)
 }
 
 fn check(cancel: &AtomicBool) -> Result<()> {

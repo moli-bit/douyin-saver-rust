@@ -1,6 +1,6 @@
 //! Only the visible rows request textures. File access, SQLite and decoding all
 //! stay on two worker threads, including the first lookup after a history search.
-use douyin_saver_rust::model::Task;
+use douyin_saver_rust::model::{AlbumPage, Task};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use image::{
     imageops::{self, FilterType::Triangle},
@@ -29,6 +29,7 @@ const UPLOADS: usize = 3;
 
 struct Request {
     path: PathBuf,
+    pages: Vec<AlbumPage>,
     generation: u64,
     bytes: u64,
     task_id: i64,
@@ -161,6 +162,7 @@ impl Covers {
         } else if queue.waiting.len() < QUEUE {
             queue.waiting.push_back(Request {
                 path: path.clone(),
+                pages: task.pages.clone(),
                 pass,
                 bytes: task.bytes,
                 task_id: task.id,
@@ -273,12 +275,9 @@ fn load(root: &Path, job: &Request, ffmpeg: Option<&Path>) -> Option<RgbaImage> 
         }
     }
     let source = if album {
-        let mut items: Vec<_> = fs::read_dir(path)
-            .ok()?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
-        items.sort_unstable();
-        items.iter().find_map(|p| read_item(p, ffmpeg))?
+        job.pages
+            .iter()
+            .find_map(|page| read_item(&page.checked_path(path)?, ffmpeg))?
     } else {
         read_item(path, ffmpeg)?
     };
@@ -464,6 +463,7 @@ mod tests {
         let task = sample_album(root);
         let job = Request {
             path: task.path.unwrap(),
+            pages: task.pages,
             bytes: task.bytes,
             generation: 0,
             pass: 0,

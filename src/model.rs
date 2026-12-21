@@ -37,6 +37,20 @@ pub struct Social {
     pub updated_at: i64,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AlbumPage {
+    pub name: String,
+    pub bytes: u64,
+}
+
+impl AlbumPage {
+    pub fn motion(&self) -> bool {
+        self.name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mp4"))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Task {
     pub id: i64,
@@ -52,6 +66,7 @@ pub struct Task {
     pub path: Option<PathBuf>,
     pub bytes: u64,
     pub album: bool,
+    pub pages: Vec<AlbumPage>,
     pub resolution: String,
     pub social: Social,
 }

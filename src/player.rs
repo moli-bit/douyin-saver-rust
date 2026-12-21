@@ -1,5 +1,6 @@
 //! A native portrait player. The queue and controls belong to one reusable
 //! secondary viewport. Only the parent persists marks and handles external URLs.
+mod album;
 mod art;
 mod comments;
 mod controls;
@@ -25,10 +26,11 @@ pub enum Action {
 
 fn playable(task: &Task) -> bool {
     task.path.as_ref().is_some_and(|path| {
-        !task.album
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        if task.album {
+            return !task.pages.is_empty() && path.is_dir();
+        }
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
             && path
                 .metadata()
                 .is_ok_and(|m| m.is_file() && (task.bytes == 0 || task.bytes == m.len()))
@@ -136,6 +138,8 @@ fn avatar(bytes: &[u8]) -> Option<ColorImage> {
 
 #[derive(Default)]
 struct Scene {
+    page: usize,
+    still: Option<album::Still>,
     image: Option<TextureHandle>,
     poster: Option<TextureHandle>,
     background: Option<TextureHandle>,
@@ -227,8 +231,10 @@ impl Player {
         let mut refresh = false;
         for (index, old) in self.tasks.iter_mut().enumerate() {
             if old.id == task.id {
-                refresh |=
-                    old.path != task.path || old.bytes != task.bytes || old.album != task.album;
+                refresh |= old.path != task.path
+                    || old.bytes != task.bytes
+                    || old.album != task.album
+                    || old.pages != task.pages;
                 if self.current == index {
                     if old.social.avatar != task.social.avatar {
                         self.scene.face = None;
@@ -305,24 +311,24 @@ impl Player {
         let task = &self.tasks[index];
         self.scene = Scene {
             description: description(task),
-            started: Some(Instant::now()),
             ..Scene::default()
         };
         if !playable(task) {
-            self.scene.error = Some("视频已移动或文件大小有变化".into());
-            self.scene.started = None;
+            self.scene.error = Some(
+                if task.album {
+                    "图集已移动或没有可播放的页面"
+                } else {
+                    "视频已移动或文件大小有变化"
+                }
+                .into(),
+            );
             if let Some(engine) = &mut self.engine {
                 engine.stop()
             }
             return;
         }
-        let volume = self.effective_volume();
-        self.engine.get_or_insert_with(Engine::new).play(
-            task.path.as_ref().unwrap().clone(),
-            volume,
-            self.rate,
-        );
         self.actions.push(Action::Selected(task.id));
+        self.load_media(0, false);
     }
 
     fn neighbor(&self, delta: isize) -> Option<usize> {
@@ -341,22 +347,21 @@ impl Player {
         );
     }
 
-    fn step(&mut self, delta: isize) {
-        if let Some(index) = self.neighbor(delta) {
-            self.select(index);
-        }
-    }
-
     fn repeat(&mut self) {
+        if self.scene.busy {
+            return;
+        }
+        if let Some(still) = &mut self.scene.still {
+            still.seek(0);
+            return;
+        }
         let volume = self.effective_volume();
         let Some(engine) = &mut self.engine else {
             return;
         };
-        if self.scene.busy {
-            return;
-        }
-        if !playable(&self.tasks[self.current]) {
-            self.scene.error = Some("视频已移动或文件大小有变化".into());
+        let task = &self.tasks[self.current];
+        if !playable(task) || (task.album && task.page_path(self.scene.page).is_none()) {
+            self.scene.error = Some("文件已移动或大小有变化".into());
             engine.stop();
             return;
         }
@@ -380,29 +385,39 @@ impl Player {
         {
             return;
         }
-        // Continuous playback follows the same wraparound order as the wheel.
-        // Keep the current clip while reading its comments or if it's the only playable one.
-        if self.auto && !self.reading_comments() {
-            let previous = self.current;
-            self.step(1);
-            if self.current != previous {
-                *status = Status::default();
-                return;
-            }
+        // Advance within this work before considering the next one. A page
+        // change keeps the same comments, social state and work selection.
+        let pages = self.tasks[self.current].pages.len();
+        if self.reading_comments() {
+            self.repeat();
+        } else if self.scene.page + 1 < pages {
+            self.change_page(self.scene.page + 1);
+        } else if let Some(next) = self.auto.then(|| self.neighbor(1)).flatten() {
+            self.select(next);
+        } else if pages > 1 {
+            self.change_page(0);
+        } else {
+            self.repeat();
         }
-        self.repeat();
-        if let Some(engine) = &self.engine {
-            *status = engine.status();
-        }
+        *status = self.status();
     }
 
     fn toggle(&mut self, status: &Status) {
         self.scene.pending_click = None;
         if self.scene.error.is_some() {
-            self.select(self.current)
+            if self.tasks[self.current].album {
+                self.change_page(self.scene.page);
+            } else {
+                self.select(self.current);
+            }
+        } else if let Some(still) = &mut self.scene.still {
+            still.toggle();
         } else if status.ended && status.paused {
             self.repeat();
         } else if let Some(v) = &self.engine {
+            if status.paused {
+                v.volume(self.effective_volume());
+            }
             if status.paused && self.scene.started.is_some() {
                 // A long pause before the first frame is not a decode timeout.
                 self.scene.started = Some(Instant::now());
@@ -413,6 +428,10 @@ impl Player {
 
     fn seek(&mut self, status: &Status, ms: i64) {
         if status.duration <= 0 {
+            return;
+        }
+        if let Some(still) = &mut self.scene.still {
+            still.seek(ms);
             return;
         }
         if status.ended {
@@ -496,6 +515,9 @@ impl Player {
                         Key::ArrowUp | Key::W => self.quick_swipe(-1, now, !repeat),
                         Key::ArrowDown | Key::S => self.quick_swipe(1, now, !repeat),
                         _ if self.swipe.moving() && !matches!(key, Key::Escape | Key::F11) => {}
+                        Key::ArrowLeft | Key::ArrowRight if self.tasks[self.current].album => {
+                            self.turn_page(if key == Key::ArrowLeft { -1 } else { 1 })
+                        }
                         Key::ArrowLeft => self.seek(status, status.time - 5000),
                         Key::ArrowRight => self.seek(status, status.time + 5000),
                         _ if repeat => {}
@@ -559,7 +581,14 @@ impl Player {
         {
             // The last loop's image can still be visible. Only a fresh frame
             // proves that this pass decoded successfully.
-            self.scene.error = Some("未能读取视频画面".into());
+            self.scene.error = Some(
+                if self.scene.still.is_some() {
+                    "未能读取本页图片"
+                } else {
+                    "未能读取视频画面"
+                }
+                .into(),
+            );
             self.scene.started = None;
             v.stop()
         }
@@ -569,6 +598,12 @@ impl Player {
                 self.scene.face =
                     Some(ctx.load_texture("author-avatar", img, TextureOptions::LINEAR));
             }
+        }
+        if let Some(still) = &mut self.scene.still {
+            if self.scene.image.is_some() && !self.scene.busy {
+                still.tick(ctx.input(|i| i.time), self.rate);
+            }
+            return still.status();
         }
         status
     }
@@ -637,7 +672,11 @@ impl Player {
                 p,
                 r.center() + vec2(0., 15.),
                 Align2::CENTER_CENTER,
-                "点击重试 · 滚轮切换",
+                if self.tasks[self.current].pages.len() > 1 {
+                    "点击重试 · 左右切页"
+                } else {
+                    "点击重试 · 滚轮切换"
+                },
                 12. * scale,
                 Color32::from_gray(194),
                 true,
@@ -676,15 +715,19 @@ impl Player {
         let now = ctx.input(|i| i.time);
         self.advance_swipe(ctx, now);
         let mut status = self.receive(ctx);
-        let before = self.current;
+        let before = (self.current, self.scene.page);
         if self.input(ctx, now, &status) {
             return true;
         }
-        if before != self.current || status.ended {
+        if before != (self.current, self.scene.page) || status.ended {
             // A keyboard pause, seek or selection can consume the end event
             // in this very frame. Don't act on a stale decoder status.
-            status = self.engine.as_ref().map(Engine::status).unwrap_or_default();
-            self.on_end(&mut status);
+            status = self.status();
+            // Pointer clicks are delivered to the buttons below. Let a manual
+            // turn or seek win if it coincides with the last frame.
+            if !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+                self.on_end(&mut status);
+            }
         }
         if !self.swipe.moving() && self.scene.pending_comment.is_some_and(|due| now >= due) {
             self.scene.pending_comment = None;
@@ -722,7 +765,8 @@ impl Player {
                     scale,
                 );
                 if !self.scene.busy {
-                    let over = self.social_controls(ui, scene, now, scale);
+                    let over = self.page_controls(ui, scene, scale)
+                        | self.social_controls(ui, scene, now, scale);
                     if !over && click.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         if click.double_clicked() || click.triple_clicked() {
@@ -1011,7 +1055,7 @@ mod tests {
         });
     }
 
-    fn click(player: &mut Player, ctx: &egui::Context, time: f64, pos: Pos2) {
+    pub(super) fn click(player: &mut Player, ctx: &egui::Context, time: f64, pos: Pos2) {
         for (index, pressed) in [true, false].into_iter().enumerate() {
             frame(
                 player,

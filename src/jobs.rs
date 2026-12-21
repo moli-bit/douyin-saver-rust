@@ -197,7 +197,7 @@ impl Workers {
             let Some(data) = missing_social(
                 &task,
                 &stop,
-                download::resolve_social,
+                |id, stop| download::resolve_social_for(id, task.album, stop),
                 download::fetch_image,
             ) else {
                 return;

@@ -580,11 +580,11 @@ impl App {
         let t = library::load(&self.root, id)?;
         let path = || t.path.as_deref().context("文件缺失，请重新下载");
         match a {
-            Click::Play if !t.album => {
+            Click::Play => {
                 ensure!(present(&t), "文件缺失，请重新下载");
                 self.player.open(self.history.playlist(&self.root)?, id);
             }
-            Click::Play | Click::Open => platform::open(path()?)?,
+            Click::Open => platform::open(path()?)?,
             Click::WorkPage => platform::comment(&t.work_id, t.album)?,
             Click::Locate => platform::locate(path()?)?,
             Click::Retry => self.submit(&t.url, false)?,
@@ -710,19 +710,38 @@ fn chip(ui: &Ui, r: Rect, t: &Task, ok: bool, frac: Option<f32>) {
         (Some(_), _, _) if t.message == "等待下载" => ("排队中".into(), MUTE),
         (Some(_), _, _) if t.message.ends_with("秒后开始下载") => ("等待中".into(), BLUE),
         (Some(_), _, _) => ("处理中".into(), Color::from_rgb(153, 178, 255)),
-        (_, _, true) => ("已完成".into(), Color::from_rgb(70, 226, 187)),
+        (_, "done", true) if t.album => ("图文".into(), Color::from_rgb(161, 187, 255)),
+        (_, "done", true) => ("视频".into(), Color::from_rgb(70, 226, 187)),
         (_, "error", _) => ("失败".into(), Color::from_rgb(255, 132, 137)),
         (_, "cancel", _) => ("已取消".into(), MUTE),
         _ => ("文件缺失".into(), MUTE),
     };
-    let width = title.chars().count() as f32 * 13. + 28.;
+    let media = ok && frac.is_none() && t.state == "done";
+    let inset = if media { 26. } else { 21. };
+    let width = title.chars().count() as f32 * 13. + inset + 7.;
     let chip = Rect::from_min_size(r.min + vec2(14., 15.), vec2(width, 25.));
-    ui.painter().rect_filled(chip, 13, INK);
-    ui.painter()
-        .circle_filled(chip.left_center() + vec2(12., 0.), 3.1, mark);
+    let p = ui.painter();
+    p.rect_filled(chip, 13, INK);
+    let c = chip.left_center() + vec2(14., 0.);
+    if media && t.album {
+        let front = Rect::from_center_size(c + vec2(1.5, -1.5), vec2(10., 9.));
+        p.rect_filled(front, 2, mark);
+        p.add(egui::Shape::line(
+            vec![c - vec2(6., 3.), c + vec2(-6., 5.5), c + vec2(3., 5.5)],
+            Stroke::new(1.5, mark),
+        ));
+    } else if media {
+        p.add(egui::Shape::convex_polygon(
+            vec![c - vec2(4., 5.5), c + vec2(5.5, 0.), c + vec2(-4., 5.5)],
+            mark,
+            Stroke::NONE,
+        ));
+    } else {
+        p.circle_filled(chip.left_center() + vec2(12., 0.), 3.1, mark);
+    }
     text(
         ui,
-        chip.left_center() + vec2(21., 0.),
+        chip.left_center() + vec2(inset, 0.),
         Align2::LEFT_CENTER,
         &title,
         12.5,
@@ -867,7 +886,11 @@ fn card(
         parts.push(format!("{:.1} MB", t.bytes as f64 / 1048576.));
     }
     if ok {
-        parts.push(if t.album { "图文" } else { "MP4" }.to_string());
+        parts.push(if t.album {
+            format!("{} 页", t.pages.len())
+        } else {
+            "MP4".to_string()
+        });
     }
     let status = if !ok && !t.message.is_empty() {
         t.message.clone()
@@ -959,7 +982,7 @@ fn card(
         right.min.x = bar.center().x + 4.;
         control(
             l,
-            if t.album { "打开图集" } else { "播放" },
+            if t.album { "看图文" } else { "播放" },
             Click::Play,
             true,
             true,
@@ -1003,6 +1026,102 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+    #[test]
+    fn only_completed_cards_show_the_work_type() {
+        let ctx = Ctx::default();
+        setup(&ctx);
+        let rect = Rect::from_min_size(pos2(12., 12.), vec2(156., 221.));
+        for (state, album, ok, frac, expected) in [
+            ("done", true, true, None, "图文"),
+            ("done", false, true, None, "视频"),
+            ("done", true, false, None, "文件缺失"),
+            ("error", false, false, None, "失败"),
+            ("cancel", true, false, None, "已取消"),
+            ("running", true, false, Some(0.5), "50%"),
+        ] {
+            let task = Task {
+                state: state.into(),
+                album,
+                pages: if album {
+                    vec![douyin_saver_rust::model::AlbumPage {
+                        name: "01.mp4".into(),
+                        bytes: 1,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let out = ctx.run(input(780., vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| chip(ui, rect, &task, ok, frac));
+            });
+            let label = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(label.galley.text(), expected);
+            assert!(label.visual_bounding_rect().right() < trash_rect(rect).left());
+        }
+    }
+
+    #[test]
+    fn album_cover_and_view_button_open_player_in_both_history_views() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        library::init(root)?;
+        let album = root.join("作者").join("图文");
+        fs::create_dir_all(&album)?;
+        image::RgbImage::new(12, 8).save(album.join("01.webp"))?;
+        let id = library::remember(
+            root,
+            &Task {
+                work_id: "7100000000000000001".into(),
+                state: "done".into(),
+                path: Some(album),
+                ..Default::default()
+            },
+        )?;
+        let ctx = Ctx::default();
+        let mut app = App::new(&ctx, root.into(), logo()?)?;
+        for all in [false, true] {
+            app.history.all = all;
+            app.reload();
+            let (task, ok) = app.history.rows[0].clone();
+            assert!(ok && task.album);
+            let rect = Rect::from_min_size(pos2(12., 12.), vec2(156., 221.));
+            for (pos, expected) in [
+                (pos2(80., 110.), Click::Play),
+                (pos2(55., 207.), Click::Play),
+                (pos2(125., 207.), Click::Locate),
+            ] {
+                let mut action = None;
+                for events in [vec![], mouse(pos, true), mouse(pos, false)] {
+                    let _ = ctx.run(input(780., events), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if let Some(a) = card(ui, rect, &task, ok, None, None) {
+                                action = Some(a);
+                            }
+                        });
+                    });
+                }
+                assert_eq!(action, Some(expected));
+                if expected == Click::Play {
+                    app.card_action(id, expected)?;
+                    let mut actions = Vec::new();
+                    let _ = ctx.run(input(780., vec![]), |ctx| {
+                        actions.extend(app.player.show(ctx))
+                    });
+                    assert_eq!(actions, [Action::Selected(id)]);
+                    app.player.close();
+                }
+            }
+        }
+        Ok(())
     }
     #[test]
     fn trash_is_clickable_independent_of_file_link_and_size() {
