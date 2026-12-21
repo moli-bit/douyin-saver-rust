@@ -1,9 +1,9 @@
 //! Only the two adjacent local clips need a first frame. A single worker owns
 //! the decoder process; a new selection replaces pending work and cancels the
 //! current extraction without waiting for a process or file on the UI thread.
-use crate::model::Task;
+use crate::model::{AlbumPage, Task};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use image::{ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use rusqlite::{params, Connection, OpenFlags};
 use std::{
     fs::Metadata,
@@ -26,6 +26,7 @@ struct Clip {
     id: i64,
     path: PathBuf,
     bytes: u64,
+    first_page: Option<AlbumPage>,
     aspect: Option<(u32, u32)>,
 }
 
@@ -70,18 +71,27 @@ impl Previews {
             let Some(path) = task.path.as_ref() else {
                 continue;
             };
-            if task.album
-                || clips.iter().any(|clip| clip.id == task.id)
-                || !path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-            {
+            if clips.iter().any(|clip| clip.id == task.id) {
                 continue;
             }
+            let first_page = if task.album {
+                let Some(page) = task.pages.first() else {
+                    continue;
+                };
+                Some(page.clone())
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+            {
+                None
+            } else {
+                continue;
+            };
             clips.push(Clip {
                 id: task.id,
                 path: path.clone(),
                 bytes: task.bytes,
+                first_page,
                 aspect: task
                     .resolution
                     .split_once(['×', 'x', 'X'])
@@ -264,7 +274,11 @@ fn plain(path: &Path) -> Option<Metadata> {
 
 fn version(clip: &Clip) -> Option<String> {
     let m = plain(&clip.path)?;
-    if !m.is_file() || m.len() == 0 || (clip.bytes != 0 && clip.bytes != m.len()) {
+    if clip.first_page.is_some() {
+        if !m.is_dir() {
+            return None;
+        }
+    } else if !m.is_file() || m.len() == 0 || (clip.bytes != 0 && clip.bytes != m.len()) {
         return None;
     }
     let ns = m
@@ -307,14 +321,58 @@ fn load(
     if cancelled() {
         return None;
     }
-    let frame = match ffmpeg {
-        Some(program) => first_frame(program, &clip.path, cancelled),
-        None => cached(root, relative.to_str()?, &stamp, clip.aspect),
+    let path = match &clip.first_page {
+        Some(page) => page.checked_path(&clip.path)?,
+        None => clip.path.clone(),
+    };
+    let frame = match (&clip.first_page, ffmpeg) {
+        // Decode a still once in the first pass even without an FFmpeg runtime.
+        (Some(page), _) if !page.motion() => {
+            if ffmpeg.is_some() {
+                return None;
+            }
+            still_frame(&path, SIDE)
+        }
+        (_, Some(program)) => first_frame(program, &path, cancelled),
+        (_, None) => cached(root, relative.to_str()?, &stamp, clip.aspect),
     }?;
     if cancelled() || version(clip)? != stamp {
         return None;
     }
     Some(frame)
+}
+
+/// Decode on a worker, respecting the downloader's image size limits and EXIF rotation.
+pub(super) fn still_frame(path: &Path, side: u32) -> Option<ColorImage> {
+    let meta = plain(path)?;
+    if !meta.is_file() || meta.len() > 96 << 20 || side == 0 {
+        return None;
+    }
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    limits.max_alloc = Some(192 << 20);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if !(1..=40_000_000).contains(&(u64::from(w) * u64::from(h)))
+        || decoder.total_bytes() > 192 << 20
+    {
+        return None;
+    }
+    let orientation = decoder.orientation().ok();
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    if w.max(h) > side {
+        image = image.resize(side, side, image::imageops::FilterType::Triangle);
+    }
+    Some(ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.into_rgba8().as_raw(),
+    ))
 }
 
 fn decode(bytes: &[u8], side: u32, aspect: Option<(u32, u32)>) -> Option<ColorImage> {
@@ -485,6 +543,38 @@ mod tests {
     }
 
     #[test]
+    fn neighboring_album_loads_its_first_still_without_ffmpeg() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let album = root.join("作者").join("图文");
+        fs::create_dir_all(&album).unwrap();
+        let path = album.join("1.png");
+        image::RgbImage::new(150, 300).save(&path).unwrap();
+        let task = Task {
+            id: 1,
+            path: Some(album),
+            album: true,
+            pages: vec![AlbumPage {
+                name: "1.png".into(),
+                bytes: path.metadata().unwrap().len(),
+            }],
+            ..Default::default()
+        };
+        let worker = Arc::new(Worker::default());
+        let mut previews = Previews {
+            worker: Some(worker.clone()),
+            textures: vec![],
+        };
+        previews.prepare(Some(&task), None);
+        let batch = worker.state.lock().unwrap().batch.take().unwrap();
+        let clip = &batch.clips[0];
+        assert_eq!(load(root, None, clip, &|| false).unwrap().size, [150, 300]);
+        assert_eq!(still_frame(&path, 100).unwrap().size, [50, 100]);
+        fs::write(path, b"oops").unwrap();
+        assert!(load(root, None, clip, &|| false).is_none());
+    }
+
+    #[test]
     fn cached_fallback_validates_path_size_and_stamp() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -496,6 +586,7 @@ mod tests {
             id: 1,
             path,
             bytes: 6,
+            first_page: None,
             aspect: Some((720, 1280)),
         };
         let db = Connection::open(root.join("下载记录.sqlite3")).unwrap();
@@ -608,7 +699,16 @@ mod tests {
                 ..Default::default()
             }
         };
-        let (a, b) = (task(1), task(2));
+        let (a, mut b) = (task(1), task(2));
+        let album = folder.join("图集");
+        fs::create_dir(&album).unwrap();
+        fs::rename(b.path.take().unwrap(), album.join("1.mp4")).unwrap();
+        b.path = Some(album);
+        b.album = true;
+        b.pages.push(AlbumPage {
+            name: "1.mp4".into(),
+            bytes: b.bytes,
+        });
         let worker = Arc::new(Worker::default());
         let mut previews = Previews {
             worker: Some(worker.clone()),

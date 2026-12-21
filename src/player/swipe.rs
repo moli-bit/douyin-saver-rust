@@ -1,4 +1,4 @@
-//! One vertical strip, shared by direct dragging, the wheel and the keyboard.
+//! Vertical gestures change works. Horizontal drags turn pages within an album.
 //! Offset is a fraction of one page including its gap. Negative moves up.
 use super::*;
 
@@ -25,6 +25,7 @@ struct Glide {
 #[derive(Default)]
 pub(super) struct Swipe {
     anchor: Option<Pos2>,
+    horizontal: Option<f32>,
     dragging: bool,
     offset: f32,
     adjacent: Option<usize>,
@@ -53,6 +54,7 @@ impl Swipe {
     }
 
     fn release(&mut self, now: f64, cancelled: bool) {
+        self.horizontal = None;
         if self.anchor.take().is_none() || !self.dragging {
             return;
         }
@@ -87,12 +89,21 @@ impl Player {
             return;
         };
         let d = pos - start;
+        if self.swipe.horizontal.is_some() {
+            self.swipe.horizontal = Some(d.x);
+            return;
+        }
         if !self.swipe.dragging {
             if d.length_sq() < 36. {
                 return;
             }
             if d.y.abs() <= d.x.abs() {
-                self.swipe.anchor = None;
+                if self.tasks[self.current].pages.len() > 1 && !self.reading_comments() {
+                    self.swipe.horizontal = Some(d.x);
+                    self.scene.pending_click = None;
+                } else {
+                    self.swipe.anchor = None;
+                }
                 return;
             }
             self.swipe.dragging = true;
@@ -107,6 +118,16 @@ impl Player {
         } else {
             0.
         };
+    }
+
+    fn finish_drag(&mut self, r: Rect, now: f64) {
+        let horizontal = self.swipe.horizontal;
+        self.swipe.release(now, false);
+        if let Some(dx) = horizontal {
+            if dx.abs() >= (r.width() * 0.12).clamp(28., 80.) {
+                self.turn_page(if dx < 0. { 1 } else { -1 });
+            }
+        }
     }
 
     pub(super) fn gesture_event(&mut self, r: Rect, e: &Event, now: f64) {
@@ -152,11 +173,11 @@ impl Player {
                 ..
             } => {
                 self.drag_to(r, pos);
-                self.swipe.release(now, false);
+                self.finish_drag(r, now);
             }
             // Windows may not send a mouse-up after the pointer leaves the
             // player. Use the last visible position at the edge of the window.
-            Event::PointerGone => self.swipe.release(now, false),
+            Event::PointerGone => self.finish_drag(r, now),
             Event::WindowFocused(false)
             | Event::Touch {
                 phase: TouchPhase::Cancel,

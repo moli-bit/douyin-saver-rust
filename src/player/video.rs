@@ -125,6 +125,7 @@ pub(super) struct Status {
 struct Slot {
     display_size: OnceLock<(u32, u32)>,
     pause_requested: AtomicBool,
+    decoded: AtomicBool,
     format: Mutex<Size>,
     spare: Mutex<Option<Box<Picture>>>,
     ready: Mutex<Option<ColorImage>>,
@@ -214,6 +215,7 @@ unsafe extern "C" fn unlock(opaque: Ptr, picture: Ptr, _planes: *const Ptr) {
             size: [width, height],
             pixels,
         });
+        slot.decoded.store(true, Ordering::Relaxed);
     }
 }
 
@@ -335,9 +337,9 @@ impl Native {
             let time = (v.media_player_get_time)(p).max(0);
             let duration = (v.media_player_get_length)(p).max(0);
             let pause_requested = slot.pause_requested.load(Ordering::Relaxed);
-            // A pause sent while opening may have reached VLC before it was
-            // ready. Honor it once playback starts, including after a loop.
-            if state == 3 && pause_requested {
+            // Pausing VLC before its first frame can leave a newly selected
+            // motion page blank until the user resumes.
+            if state == 3 && pause_requested && slot.decoded.load(Ordering::Relaxed) {
                 (v.media_player_set_pause)(p, 1);
             }
             let mut status = guard(&slot.status);
@@ -371,6 +373,7 @@ enum Source {
 
 enum Command {
     Play(Source, Arc<Slot>, i32, f32),
+    Still(PathBuf, Arc<Slot>),
     Pause(bool),
     Seek(i64),
     Rate(f32),
@@ -380,12 +383,14 @@ enum Command {
 }
 
 fn run(rx: Receiver<Command>, folder: PathBuf, silent: bool) {
-    let mut native = Native::new(&folder, silent);
+    // Still pages do not require a VLC installation. Both kinds of media use
+    // the same worker and slot lifetime, even when flipping pages quickly.
+    let mut native: Option<Result<Native>> = None;
     loop {
         let command = match rx.recv_timeout(Duration::from_millis(55)) {
             Ok(cmd) => cmd,
             Err(RecvTimeoutError::Timeout) => {
-                if let Ok(v) = &native {
+                if let Some(Ok(v)) = &native {
                     v.poll()
                 }
                 continue;
@@ -395,17 +400,29 @@ fn run(rx: Receiver<Command>, folder: PathBuf, silent: bool) {
         match command {
             Command::Quit => break,
             Command::Stop(ack) => {
-                if let Ok(v) = &mut native {
+                if let Some(Ok(v)) = &mut native {
                     v.stop()
                 }
                 let _ = ack.send(());
+            }
+            Command::Still(path, slot) => {
+                if Arc::strong_count(&slot) == 1 {
+                    continue;
+                }
+                if let Some(Ok(v)) = &mut native {
+                    v.stop();
+                }
+                match super::preview::still_frame(&path, 1600) {
+                    Some(frame) => *guard(&slot.ready) = Some(frame),
+                    None => guard(&slot.status).error = Some("无法读取本页图片".into()),
+                }
             }
             Command::Play(source, slot, volume, rate) => {
                 // Rapid scrolling may have already invalidated an earlier request.
                 if Arc::strong_count(&slot) == 1 {
                     continue;
                 }
-                let result = match &mut native {
+                let result = match native.get_or_insert_with(|| Native::new(&folder, silent)) {
                     Ok(v) => v.play(source, slot.clone(), volume, rate),
                     Err(e) => Err(anyhow::anyhow!("{e}")),
                 };
@@ -414,12 +431,14 @@ fn run(rx: Receiver<Command>, folder: PathBuf, silent: bool) {
                 }
             }
             operation => {
-                if let Ok(v) = &mut native {
+                if let Some(Ok(v)) = &mut native {
+                    if v.slot.is_none() {
+                        continue;
+                    }
                     unsafe {
                         match operation {
-                            Command::Pause(paused) => {
-                                (v.vlc.media_player_set_pause)(v.player, paused.into())
-                            }
+                            Command::Pause(true) => {} // poll pauses after the first frame
+                            Command::Pause(false) => (v.vlc.media_player_set_pause)(v.player, 0),
                             Command::Seek(ms) => (v.vlc.media_player_set_time)(v.player, ms),
                             Command::Volume(volume) => {
                                 (v.vlc.audio_set_volume)(v.player, volume);
@@ -467,6 +486,17 @@ impl Engine {
 
     pub fn play(&mut self, path: PathBuf, volume: i32, rate: f32) {
         self.schedule(Source::File(path), volume, rate, 0);
+    }
+
+    pub fn still(&mut self, path: PathBuf) {
+        self.slot = Arc::default();
+        if self
+            .tx
+            .send(Command::Still(path, self.slot.clone()))
+            .is_err()
+        {
+            guard(&self.slot.status).error = Some("播放器线程不可用".into());
+        }
     }
 
     pub fn repeat(&mut self, volume: i32, rate: f32) {

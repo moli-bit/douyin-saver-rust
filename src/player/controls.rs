@@ -57,6 +57,25 @@ pub(super) fn rail_bounds(scene: Rect, scale: f32) -> [Rect; 4] {
     })
 }
 
+fn arrow_bounds(scene: Rect, scale: f32) -> [Rect; 2] {
+    // Leave the social rail clear, even at the narrowest portrait size.
+    let inset = scene.width() * 0.12;
+    [
+        scene.left() + inset.max(32. * scale),
+        scene.right() - inset.max(96. * scale),
+    ]
+    .map(|x| Rect::from_center_size(pos2(x, scene.center().y), vec2(44., 44.) * scale))
+}
+
+// Each page has an equal share of the track, independent of its duration.
+// The rightmost pixel belongs to the end of the last page.
+fn page_at(fraction: f32, count: usize) -> (usize, f32) {
+    let count = count.max(1);
+    let position = fraction.clamp(0., 1.) * count as f32;
+    let page = (position as usize).min(count - 1);
+    (page, position - page as f32)
+}
+
 // Use the same coordinates and painter for the live controls and both of the
 // translated frames during a swipe. Only the live view registers input.
 struct Bar {
@@ -139,11 +158,72 @@ impl Player {
                 ui,
                 &bar,
                 status,
-                current,
+                index,
                 false,
                 if self.auto { 1. } else { 0. },
             );
         }
+        self.page_badge(ui, scene, scale, index);
+    }
+
+    fn page_badge(&self, ui: &Ui, scene: Rect, scale: f32, index: usize) {
+        let pages = &self.tasks[index].pages;
+        let page = if index == self.current {
+            self.scene.page
+        } else {
+            0
+        };
+        let Some(item) = pages.get(page) else { return };
+        let kind = if item.motion() { "  ·  动图" } else { "" };
+        let label = format!("图文   {} / {}{kind}", page + 1, pages.len());
+        let p = ui.painter();
+        let text = p.layout_no_wrap(label, egui::FontId::proportional(13. * scale), WHITE);
+        let rect = Rect::from_min_size(
+            scene.min + vec2(16., 14.) * scale,
+            vec2(text.size().x + 22. * scale, 27. * scale),
+        );
+        p.rect_filled(rect, 20, Color32::from_black_alpha(125));
+        p.galley(rect.center() - text.size() / 2., text, WHITE);
+    }
+
+    pub(super) fn page_controls(&mut self, ui: &Ui, scene: Rect, scale: f32) -> bool {
+        self.page_badge(ui, scene, scale, self.current);
+        if self.tasks[self.current].pages.len() < 2 {
+            return false;
+        }
+        let mut over = false;
+        let [prev, next] = arrow_bounds(scene, scale);
+        for (rect, delta, hint) in [(prev, -1, "上一页  ←"), (next, 1, "下一页  →")] {
+            let response = ui
+                .interact(rect, ui.id().with(hint), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(hint);
+            over |= response.contains_pointer();
+            if response.clicked() {
+                self.turn_page(delta);
+            }
+            let c = rect.center();
+            let hot = response.hovered();
+            let p = ui.painter();
+            p.circle_filled(
+                c,
+                18. * scale,
+                Color32::from_black_alpha(if hot { 164 } else { 82 }),
+            );
+            let dx = 3.4 * delta as f32 * scale;
+            p.add(egui::Shape::line(
+                vec![
+                    c - vec2(dx, 7. * scale),
+                    c + vec2(dx, 0.),
+                    c + vec2(-dx, 7. * scale),
+                ],
+                Stroke::new(
+                    2.6 * scale,
+                    Color32::from_white_alpha(if hot { 255 } else { 188 }),
+                ),
+            ));
+        }
+        over
     }
 
     pub(super) fn social_controls(&mut self, ui: &Ui, scene: Rect, now: f64, scale: f32) -> bool {
@@ -276,6 +356,7 @@ impl Player {
     fn progress_input(&mut self, ui: &Ui, bounds: Rect, status: &Status, scale: f32) -> bool {
         let p = ui.painter();
         let length = status.duration;
+        let count = self.tasks[self.current].pages.len();
         let response = ui
             .interact(bounds, ui.id().with("seek"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -284,22 +365,37 @@ impl Player {
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
             .map(|pos| ((pos.x - bounds.left()) / bounds.width()).clamp(0., 1.));
-        if let Some(f) = cursor.filter(|_| length > 0) {
+        if let Some(f) = cursor.filter(|_| length > 0 || count > 1) {
+            let (page, ratio) = page_at(f, count);
+            let ms = (length as f64 * ratio as f64) as i64;
+            let active = page == self.scene.page;
             if response.dragged() {
                 self.scene.preview_seek = Some(f)
             }
             if response.clicked() || response.drag_stopped() {
-                self.seek(status, (length as f64 * f as f64) as i64);
+                if active {
+                    self.seek(status, ms);
+                } else {
+                    self.change_page(page);
+                }
             }
             if hovered {
                 let x = bounds.left() + f * bounds.width();
+                let stamp = if count < 2 {
+                    clock(ms)
+                } else if active && length > 0 {
+                    format!("第 {} 页  ·  {}", page + 1, clock(ms))
+                } else {
+                    format!("第 {} 页", page + 1)
+                };
+                let width = ((if count > 1 { 134. } else { 74. }) * scale).min(bounds.width());
                 let center = pos2(
-                    x.clamp(bounds.left() + 38. * scale, bounds.right() - 38. * scale),
+                    x.max(bounds.left() + width / 2.)
+                        .min(bounds.right() - width / 2.),
                     bounds.center().y - 25. * scale,
                 );
-                let stamp = clock((length as f64 * f as f64) as i64);
                 p.rect_filled(
-                    Rect::from_center_size(center, vec2(74., 27.) * scale),
+                    Rect::from_center_size(center, vec2(width, 27. * scale)),
                     6,
                     Color32::from_black_alpha(196),
                 );
@@ -368,7 +464,7 @@ impl Player {
             bar.auto,
             72.,
             scale,
-            "开启后自动播放下一条，关闭时循环当前视频",
+            "开启后自动播放下一条作品，关闭时循环当前作品",
         ) {
             self.auto = !self.auto;
             self.scene.reported_end = false;
@@ -376,48 +472,69 @@ impl Player {
         let t = ui
             .ctx()
             .animate_bool_with_time(ui.id().with("auto"), self.auto, 0.15);
-        self.paint_bar(ui, &bar, status, true, hovered, t);
+        self.paint_bar(ui, &bar, status, self.current, hovered, t);
     }
 
     // Paint only, so a gesture cannot activate controls in either moving frame.
-    fn paint_bar(
-        &self,
-        ui: &Ui,
-        bar: &Bar,
-        status: &Status,
-        current_task: bool,
-        hovered: bool,
-        t: f32,
-    ) {
+    fn paint_bar(&self, ui: &Ui, bar: &Bar, status: &Status, index: usize, hovered: bool, t: f32) {
         let p = ui.painter();
         let scale = bar.scale;
         let bounds = bar.slider;
         let length = status.duration;
+        let current_task = index == self.current;
+        let count = self.tasks[index].pages.len().max(1);
+        let page = if current_task { self.scene.page } else { 0 };
         let played = if length > 0 {
             (status.time as f32 / length as f32).clamp(0., 1.)
         } else {
             0.
         };
-        let ratio = if hovered {
-            self.scene.preview_seek.unwrap_or(played)
-        } else {
-            played
-        };
+        let (target, ratio) = self
+            .scene
+            .preview_seek
+            .filter(|_| hovered)
+            .map(|f| page_at(f, count))
+            .unwrap_or((page, played));
         let h = if hovered { 5.0 } else { 2.4 };
-        let track = Rect::from_center_size(bounds.center(), vec2(bounds.width(), h * scale));
-        let x = track.left() + ratio * track.width();
-        p.rect_filled(track, 4, Color32::from_white_alpha(90));
-        p.rect_filled(
-            Rect::from_min_max(track.min, pos2(x, track.bottom())),
-            4,
-            WHITE,
-        );
-        p.circle_filled(
-            pos2(x, track.center().y),
-            scale * if hovered { 5.8 } else { 3.8 },
-            WHITE,
-        );
-        let current = (ratio as f64 * length as f64).round() as i64;
+        let pitch = bounds.width() / count as f32;
+        let gap = if count > 1 {
+            (4. * scale).min(pitch * 0.22)
+        } else {
+            0.
+        };
+        for i in 0..count {
+            let center = pos2(bounds.left() + (i as f32 + 0.5) * pitch, bounds.center().y);
+            let track = Rect::from_center_size(center, vec2(pitch - gap, h * scale));
+            p.rect_filled(
+                track,
+                4,
+                if i < target {
+                    WHITE
+                } else {
+                    Color32::from_white_alpha(90)
+                },
+            );
+            if i == target {
+                let x = track.left() + ratio * track.width();
+                p.rect_filled(
+                    Rect::from_min_max(track.min, pos2(x, track.bottom())),
+                    4,
+                    WHITE,
+                );
+                if count == 1 || hovered {
+                    p.circle_filled(
+                        pos2(x, track.center().y),
+                        scale * if hovered { 5.8 } else { 3.8 },
+                        WHITE,
+                    );
+                }
+            }
+        }
+        let current = if target == page {
+            (ratio as f64 * length as f64).round() as i64
+        } else {
+            status.time
+        };
         let playing =
             current_task && !(status.ended || status.paused || self.scene.error.is_some());
         art::play(p, bar.play, 17. * scale, playing, WHITE);
@@ -485,6 +602,70 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn segments_map_to_whole_pages_including_the_last_pixel() {
+        for count in [0, 1] {
+            assert_eq!(page_at(0.75, count), (0, 0.75));
+            assert_eq!(page_at(1., count), (0, 1.));
+        }
+        assert_eq!(page_at(-0.1, 4), (0, 0.));
+        assert_eq!(page_at(0.25, 4), (1, 0.));
+        assert_eq!(page_at(0.625, 4), (2, 0.5));
+        assert_eq!(page_at(1., 4), (3, 1.));
+        assert_eq!(page_at(1.1, 4), (3, 1.));
+    }
+
+    #[test]
+    fn arrows_leave_social_rail_and_caption_clear() {
+        for size in [vec2(265., 390.), vec2(420., 746.), vec2(1920., 1080.)] {
+            let (scale, scene) = super::super::swipe::layout(Rect::from_min_size(Pos2::ZERO, size));
+            for arrow in arrow_bounds(scene, scale) {
+                assert!(scene.contains_rect(arrow));
+                assert!(arrow.bottom() < scene.bottom() - 112. * scale);
+                for button in rail_bounds(scene, scale) {
+                    assert!(!arrow.intersects(button));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drag_can_leave_a_missing_page_even_without_a_duration() {
+        use super::super::tests::frame;
+        use crate::model::{AlbumPage, Task};
+        use egui::Event;
+        let ctx = egui::Context::default();
+        let mut player = Player::default();
+        player.tasks.push(Task {
+            album: true,
+            pages: vec![AlbumPage::default(); 3],
+            ..Default::default()
+        });
+        player.scene.error = Some("文件缺失".into());
+        frame(&mut player, &ctx, 0., vec![]);
+        let pointer = |pos: Pos2, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let y = ctx.screen_rect().bottom() - 45.;
+        let (start, end) = (pos2(80., y), pos2(355., y));
+        frame(
+            &mut player,
+            &ctx,
+            0.1,
+            vec![Event::PointerMoved(start), pointer(start, true)],
+        );
+        frame(&mut player, &ctx, 0.2, vec![Event::PointerMoved(end)]);
+        assert_eq!(player.scene.page, 0);
+        assert!(player.scene.preview_seek.is_some());
+        frame(&mut player, &ctx, 0.3, vec![pointer(end, false)]);
+        assert_eq!(player.scene.page, 2);
+        assert!(player.scene.preview_seek.is_none());
+        assert!(player.actions.is_empty());
+    }
+
     #[test]
     fn formats_counters_and_long_videos() {
         assert_eq!(counter(None, "评论"), "评论");
